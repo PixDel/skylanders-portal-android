@@ -546,6 +546,8 @@ class ScriptInputDriver final : public rex::input::InputDriver {
           double longest_ms = 0.0;
           int over50 = 0;
           int histogram[24] = {};  // frame gaps in 5 ms steps, the last one 115 ms and more
+          std::vector<double> gaps;  // every gap, for the 1 % and 0.1 % lows
+          gaps.reserve(size_t(e.duration * 240.0));
           while (Clock::now() < until) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             const uint64_t count = guest_frame_count();
@@ -556,6 +558,7 @@ class ScriptInputDriver final : public rex::input::InputDriver {
                 longest_ms = std::max(longest_ms, gap);
                 over50 += gap > 50.0;
                 ++histogram[std::min(23, int(gap / 5.0))];
+                gaps.push_back(gap);
               }
               last_count = count;
               last_frame = now;
@@ -570,6 +573,20 @@ class ScriptInputDriver final : public rex::input::InputDriver {
             if (histogram[i]) histogram_text += fmt::format(" {}-{}ms:{}", i * 5, i * 5 + 5, histogram[i]);
           }
           REXLOG_INFO("Input script: frame gaps{}", histogram_text);
+          if (!gaps.empty()) {
+            // The lows: the frame rate of the slowest 1 % (0.1 %) of the frames, from their
+            // average gap, as frame time tools report them; and the 99th percentile gap.
+            std::sort(gaps.begin(), gaps.end(), std::greater<double>());
+            auto low = [&](double share) {
+              const size_t n = std::max<size_t>(1, size_t(double(gaps.size()) * share));
+              double sum = 0.0;
+              for (size_t i = 0; i < n; ++i) sum += gaps[i];
+              return 1000.0 / (sum / double(n));
+            };
+            const double p99 = gaps[std::min(gaps.size() - 1, gaps.size() / 100)];
+            REXLOG_INFO("Input script: 1% low {:.1f} FPS, 0.1% low {:.1f} FPS, 99th percentile frame {:.1f} ms",
+                        low(0.01), low(0.001), p99);
+          }
         } else if (e.kind == Event::Kind::kScan) {
           ScanGuestMemory(memory, e.words);
         } else if (e.kind == Event::Kind::kPoke) {
