@@ -559,6 +559,8 @@ class ScriptInputDriver final : public rex::input::InputDriver {
                 over50 += gap > 50.0;
                 ++histogram[std::min(23, int(gap / 5.0))];
                 gaps.push_back(gap);
+                // Each long one with its time, to line it up with the rest of the log.
+                if (gap > 45.0) REXLOG_INFO("Input script: long frame {:.0f} ms (frame {})", gap, count);
               }
               last_count = count;
               last_frame = now;
