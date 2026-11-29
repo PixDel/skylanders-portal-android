@@ -1852,9 +1852,27 @@ struct PictureSpent {
   ~PictureSpent() { g_picture_budget.Spent(uploaded); }
 };
 
+// The drawer the menu's pictures are made with: the one the ImGui drawer draws with now. A renderer can take over the
+// drawing after the menu was registered (NativeXRenderer's overlay replaces the presenter's immediate drawer); the
+// pictures made with the old one were then textures the new one doesn't know, and the figure pictures stayed empty
+// with the native renderer. When the drawer changes, the pictures are made again.
+rex::ui::ImGuiDrawer* g_pictures_imgui_drawer = nullptr;
+rex::ui::ImmediateDrawer* g_pictures_drawer = nullptr;
+rex::ui::ImmediateDrawer* PictureDrawer() {
+  rex::ui::ImmediateDrawer* drawer = g_pictures_imgui_drawer && g_pictures_imgui_drawer->immediate_drawer()
+                                         ? g_pictures_imgui_drawer->immediate_drawer()
+                                         : g_immediate_drawer;
+  if (drawer != g_pictures_drawer) {
+    g_textures.clear();
+    g_art_textures.clear();
+    g_pictures_drawer = drawer;
+  }
+  return drawer;
+}
+
 // The figure's picture as a texture, or null while there is none (yet).
 ImTextureID FigureTexture(const SkylanderInfo* sky) {
-  if (!sky || !g_immediate_drawer) return ImTextureID{};
+  if (!sky || !PictureDrawer()) return ImTextureID{};
   const uint32_t key = Key(*sky);
   if (auto it = g_textures.find(key); it != g_textures.end()) {
     return reinterpret_cast<ImTextureID>(it->second.get());
@@ -1873,7 +1891,7 @@ ImTextureID FigureTexture(const SkylanderInfo* sky) {
       image->rgba.size() < size_t(image->width) * image->height * 4) {
     return ImTextureID{};
   }
-  auto texture = g_immediate_drawer->CreateTexture(uint32_t(image->width),
+  auto texture = PictureDrawer()->CreateTexture(uint32_t(image->width),
                                                    uint32_t(image->height),
                                                    rex::ui::ImmediateTextureFilter::kLinear, false,
                                                    image->rgba.data());
@@ -1898,7 +1916,7 @@ std::string FigureName(const SkylanderInfo& sky) {
 }
 
 ImTextureID ArtTexture(const std::string& key) {
-  if (key.empty() || !g_immediate_drawer) return ImTextureID{};
+  if (key.empty() || !PictureDrawer()) return ImTextureID{};
   if (auto it = g_art_textures.find(key); it != g_art_textures.end()) {
     return reinterpret_cast<ImTextureID>(it->second.get());
   }
@@ -1914,7 +1932,7 @@ ImTextureID ArtTexture(const std::string& key) {
       image->rgba.size() < size_t(image->width) * image->height * 4) {
     return ImTextureID{};
   }
-  auto texture = g_immediate_drawer->CreateTexture(uint32_t(image->width),
+  auto texture = PictureDrawer()->CreateTexture(uint32_t(image->width),
                                                    uint32_t(image->height),
                                                    rex::ui::ImmediateTextureFilter::kLinear, false,
                                                    image->rgba.data());
@@ -1929,7 +1947,7 @@ ImTextureID ArtTexture(const std::string& key) {
 // null while there is none.
 std::shared_ptr<const FigureImage> OtherGameHatPicture(uint16_t hat);
 ImTextureID OtherGameHatTexture(uint16_t hat) {
-  if (!g_immediate_drawer) return ImTextureID{};
+  if (!PictureDrawer()) return ImTextureID{};
   const std::string key = "other-game-hat:" + std::to_string(hat);
   if (auto it = g_art_textures.find(key); it != g_art_textures.end()) {
     return reinterpret_cast<ImTextureID>(it->second.get());
@@ -1941,7 +1959,7 @@ ImTextureID OtherGameHatTexture(uint16_t hat) {
       image->rgba.size() < size_t(image->width) * image->height * 4) {
     return ImTextureID{};
   }
-  auto texture = g_immediate_drawer->CreateTexture(uint32_t(image->width),
+  auto texture = PictureDrawer()->CreateTexture(uint32_t(image->width),
                                                    uint32_t(image->height),
                                                    rex::ui::ImmediateTextureFilter::kLinear, false,
                                                    image->rgba.data());
@@ -6569,6 +6587,7 @@ void RegisterPortalMenu(rex::ui::ImGuiDrawer* drawer, rex::ui::WindowedAppContex
   g_drawer = drawer;
   g_app_context = app_context;
   g_immediate_drawer = immediate_drawer;
+  g_pictures_imgui_drawer = drawer;
   g_item_app_context = app_context;
   menu_input::SetOpenHandler([](DeviceId device, uint32_t user) {
     if (!g_app_context) return;

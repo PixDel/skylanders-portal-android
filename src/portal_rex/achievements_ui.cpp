@@ -493,7 +493,10 @@ void ToggleAchievementsMenu() {
   }
   rex::system::AchievementManager* manager = g_manager();
   if (!manager) return;
-  g_menu = std::make_unique<AchievementsMenu>(g_drawer, g_immediate_drawer, g_runtime, manager, [] {
+  // The drawer the dialogs draw with now (a renderer drawing itself replaces the presenter's), else the one given.
+  rex::ui::ImmediateDrawer* immediate =
+      g_drawer->immediate_drawer() ? g_drawer->immediate_drawer() : g_immediate_drawer;
+  g_menu = std::make_unique<AchievementsMenu>(g_drawer, immediate, g_runtime, manager, [] {
     // The dialog closes inside its own OnDraw; destroy it afterwards.
     if (g_app_context) g_app_context->CallInUIThreadDeferred([] { g_menu.reset(); });
   });
