@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <span>
 
@@ -23,8 +24,9 @@ class SdlPortalAudioSink final : public portal::PortalAudioSink {
   float Level() const;
 
  private:
-  explicit SdlPortalAudioSink(SDL_AudioStream* stream) : stream_(stream) {}
+  SdlPortalAudioSink(SDL_AudioStream* stream, uint32_t device) : stream_(stream), device_(device) {}
   SDL_AudioStream* stream_;
+  uint32_t device_;  // SDL_AudioDeviceID, opened at 48 kHz
   std::atomic<float> volume_{1.0f};
   std::atomic<float> level_{0.0f};
   std::atomic<double> last_submit_{0.0};  // steady clock seconds of the last Submit
