@@ -19,6 +19,10 @@
 #include "portal_rex/input_pictures.h"
 #include "portal_rex/portal_menu_input.h"
 
+REXCVAR_DEFINE_DOUBLE(menu_scale, 1.0, "UI",
+                      "Size of the menus (settings, portal, player, achievements), text and layout "
+                      "together: 1.0 as designed for a 1080p TV, larger for small screens (0.5 to 2.0)");
+
 namespace skylanders {
 namespace {
 
@@ -242,7 +246,12 @@ void AddFonts(ImFontAtlas* atlas) {
 ImFont* TitleFont() { return g_font_title ? g_font_title : ImGui::GetFont(); }
 ImFont* BoldFont() { return g_font_bold ? g_font_bold : ImGui::GetFont(); }
 
-void SetScale(float pixels_per_unit) { g_s = pixels_per_unit; }
+// menu_scale: every menu (settings, portal, player, achievements) larger or smaller, text and layout
+// together. Small screens (a 6" handheld at 1080p) read better above 1; the game sets its default.
+void SetScale(float pixels_per_unit) {
+  const double scale = REXCVAR_GET(menu_scale);
+  g_s = pixels_per_unit * static_cast<float>(scale >= 0.5 && scale <= 2.0 ? scale : 1.0);
+}
 float S(float v) { return v * g_s; }
 
 ImU32 PlayerColor(uint32_t user) {
