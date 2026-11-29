@@ -25,7 +25,7 @@
 #pragma comment(lib, "setupapi.lib")
 #pragma comment(lib, "winusb.lib")
 #pragma comment(lib, "ole32.lib")
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(__ANDROID__)  // libusb; Android has no USB portal yet
 #include <libusb.h>
 #endif
 
@@ -282,7 +282,7 @@ bool Xbox360Portal::Write(std::span<const uint8_t> buffer) {
   return false;
 }
 
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(__ANDROID__)  // libusb; Android has no USB portal yet
 
 namespace {
 
