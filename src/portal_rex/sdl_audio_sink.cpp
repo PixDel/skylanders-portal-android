@@ -16,17 +16,30 @@ std::unique_ptr<SdlPortalAudioSink> SdlPortalAudioSink::Open() {
     return nullptr;
   }
   SDL_AudioSpec spec{SDL_AUDIO_S16, 1, portal::kAudioSampleRate};
-  SDL_AudioStream* stream =
-      SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
-  if (!stream) {
+  // The device is opened at the games' 48 kHz, the stream resamples the speaker's 8 kHz to it. Opened with the
+  // speaker's own spec, the first opener set the whole device's rate: 8 kHz raised to SDL's minimum of 44.1 kHz, and
+  // the game's sound was resampled to that and back to the output's 48 kHz (dull, metallic sound on Android, Ayn Thor,
+  // 2026-11-29).
+  const SDL_AudioSpec device_spec{SDL_AUDIO_S16, 2, 48000};
+  const SDL_AudioDeviceID device = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &device_spec);
+  if (!device) {
     REXLOG_WARN("Portal: cannot open an audio device for the portal speaker: {}", SDL_GetError());
     return nullptr;
   }
-  SDL_ResumeAudioStreamDevice(stream);
-  return std::unique_ptr<SdlPortalAudioSink>(new SdlPortalAudioSink(stream));
+  SDL_AudioStream* stream = SDL_CreateAudioStream(&spec, nullptr);
+  if (!stream || !SDL_BindAudioStream(device, stream)) {
+    REXLOG_WARN("Portal: cannot play the portal speaker: {}", SDL_GetError());
+    if (stream) SDL_DestroyAudioStream(stream);
+    SDL_CloseAudioDevice(device);
+    return nullptr;
+  }
+  return std::unique_ptr<SdlPortalAudioSink>(new SdlPortalAudioSink(stream, device));
 }
 
-SdlPortalAudioSink::~SdlPortalAudioSink() { SDL_DestroyAudioStream(stream_); }
+SdlPortalAudioSink::~SdlPortalAudioSink() {
+  SDL_DestroyAudioStream(stream_);
+  SDL_CloseAudioDevice(device_);
+}
 
 float SdlPortalAudioSink::Level() const {
   const double now =
