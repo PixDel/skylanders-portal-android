@@ -7288,19 +7288,44 @@ void SwapToFigureForPlayer1(uint16_t id, uint16_t variant) {
   OpenMenu(DeviceId::kInvalid, 0, false, false, {*path}, {sky});
 }
 
+// Runs `work` on the UI thread (the providers are meant for it) and waits at most two seconds.
+template <typename T>
+std::optional<T> OnUIThread(std::function<T()> work) {
+  if (!g_app_context) return std::nullopt;
+  auto promise = std::make_shared<std::promise<T>>();
+  auto result = promise->get_future();
+  g_app_context->CallInUIThread([promise, work = std::move(work)] { promise->set_value(work()); });
+  if (result.wait_for(std::chrono::seconds(2)) != std::future_status::ready) return std::nullopt;
+  return result.get();
+}
+
 std::string SecondScreenFigures() {
-  // "<pictures folder>\n" then "<id>\t<variant>\t<game>\t<name>\n" for each Skylander with a picture.
-  std::string out = Utf8Path(g_own_pictures_dir) + "\n";
-  std::error_code ec;
-  for (const SkylanderInfo& sky : portal::AllSkylanders()) {
-    if (!SecondScreenCategory(sky.category)) continue;
-    char file[32];
-    std::snprintf(file, sizeof(file), "%u-%u.png", unsigned(sky.id), unsigned(sky.variant));
-    if (!std::filesystem::exists(g_own_pictures_dir / file, ec)) continue;
-    out += std::to_string(sky.id) + "\t" + std::to_string(sky.variant) + "\t" + std::string(sky.game) + "\t" +
-           FigureName(sky) + "\n";
-  }
-  return out;
+  // "<id>\t<variant>\t<game>\t<name>\n" for each of this game's Skylanders (the game is the picture
+  // folder's name, SharedPicturesDir), in the catalog's order.
+  const std::string game = Utf8Path(g_own_pictures_dir.filename());
+  return OnUIThread<std::string>([game] {
+           std::string out;
+           for (const SkylanderInfo& sky : portal::AllSkylanders()) {
+             if (sky.game != game || !SecondScreenCategory(sky.category)) continue;
+             out += std::to_string(sky.id) + "\t" + std::to_string(sky.variant) + "\t" + std::string(sky.game) +
+                    "\t" + FigureName(sky) + "\n";
+           }
+           return out;
+         })
+      .value_or(std::string());
+}
+
+// The figure's picture from the game (the menu's image provider), once the game has it.
+std::shared_ptr<const FigureImage> SecondScreenPicture(uint16_t id, uint16_t variant) {
+  return OnUIThread<std::shared_ptr<const FigureImage>>([id, variant]() -> std::shared_ptr<const FigureImage> {
+           FigureImageProvider provider;
+           {
+             std::lock_guard lock(g_provider_mutex);
+             provider = g_image_provider;
+           }
+           return provider ? provider(id, variant) : nullptr;
+         })
+      .value_or(nullptr);
 }
 
 std::string SecondScreenOnPortal() {
@@ -7327,6 +7352,26 @@ extern "C" JNIEXPORT jstring JNICALL Java_de_pixdel_ssarecomp_SecondScreen_nativ
 }
 extern "C" JNIEXPORT jstring JNICALL Java_de_pixdel_ssarecomp_SecondScreen_nativeSecondScreenOnPortal(JNIEnv* env, jclass) {
   return env->NewStringUTF(skylanders::SecondScreenOnPortal().c_str());
+}
+// The picture as {width, height, ARGB pixels...}, or null while the game doesn't have it.
+extern "C" JNIEXPORT jintArray JNICALL Java_de_pixdel_ssarecomp_SecondScreen_nativeFigurePicture(JNIEnv* env, jclass,
+                                                                                          jint id, jint variant) {
+  const auto image = skylanders::SecondScreenPicture(uint16_t(id), uint16_t(variant));
+  if (!image || image->width <= 0 || image->height <= 0 ||
+      image->rgba.size() < size_t(image->width) * image->height * 4) {
+    return nullptr;
+  }
+  const size_t n = size_t(image->width) * image->height;
+  std::vector<jint> out(n + 2);
+  out[0] = image->width;
+  out[1] = image->height;
+  for (size_t i = 0; i < n; ++i) {
+    const uint8_t* p = &image->rgba[i * 4];
+    out[i + 2] = jint((uint32_t(p[3]) << 24) | (uint32_t(p[0]) << 16) | (uint32_t(p[1]) << 8) | p[2]);
+  }
+  jintArray array = env->NewIntArray(jsize(out.size()));
+  if (array) env->SetIntArrayRegion(array, 0, jsize(out.size()), out.data());
+  return array;
 }
 extern "C" JNIEXPORT void JNICALL Java_de_pixdel_ssarecomp_SecondScreen_nativeSwapToFigure(JNIEnv*, jclass, jint id,
                                                                                     jint variant) {
