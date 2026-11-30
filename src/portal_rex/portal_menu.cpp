@@ -7237,7 +7237,7 @@ namespace {
 bool SecondScreenCategory(std::string_view category) {
   static constexpr std::string_view kShown[] = {"Cores",        "Variants",      "Chase Variants", "Giants",
                                                 "LightCores",   "Eon's Elite",   "Trap Masters",   "SuperChargers",
-                                                "Senseis",      "Sensei Variants"};
+                                                "Senseis",      "Sensei Variants", "Swappers"};
   return std::find(std::begin(kShown), std::end(kShown), category) != std::end(kShown);
 }
 
@@ -7267,25 +7267,36 @@ std::optional<std::filesystem::path> NewestFigureFile(const SkylanderInfo& sky) 
 }  // namespace
 
 // UI thread.
-void SwapToFigureForPlayer1(uint16_t id, uint16_t variant) {
-  const SkylanderInfo* sky = portal::FindSkylander(id, variant);
+// The figures that go on together: one, or a swapper's top and bottom. UI thread.
+void SwapToFiguresForPlayer1(const std::vector<std::pair<uint16_t, uint16_t>>& wanted) {
   portal::SoftwarePortal* software = GetSoftwarePortal();
-  if (!sky || !software || !g_drawer) return;
+  if (!software || !g_drawer || wanted.empty()) return;
+  std::vector<const SkylanderInfo*> skies;
+  for (const auto& [id, variant] : wanted) {
+    if (const SkylanderInfo* sky = portal::FindSkylander(id, variant)) skies.push_back(sky);
+  }
+  if (skies.size() != wanted.size()) return;
   if (g_menu || menu_input::MenuOpen()) {
-    REXLOG_INFO("Second screen: {} not put on, a menu is open", sky->name);
+    REXLOG_INFO("Second screen: {} not put on, a menu is open", skies.front()->name);
     return;
   }
+  std::vector<const SkylanderInfo*> on;
   for (int slot : PlayerSkylanderSlots(0)) {
-    if (FigureIn(slot) == sky) return;  // on the portal already
+    if (const SkylanderInfo* sky = FigureIn(slot)) on.push_back(sky);
   }
-  std::optional<std::filesystem::path> path = NewestFigureFile(*sky);
-  if (!path) path = CreateFigureFile(*sky);
-  if (!path) {
-    REXLOG_WARN("Second screen: no figure file for {}", sky->name);
-    return;
+  if (on.size() == skies.size() && std::is_permutation(on.begin(), on.end(), skies.begin())) return;  // there already
+  std::vector<std::filesystem::path> paths;
+  for (const SkylanderInfo* sky : skies) {
+    std::optional<std::filesystem::path> path = NewestFigureFile(*sky);
+    if (!path) path = CreateFigureFile(*sky);
+    if (!path) {
+      REXLOG_WARN("Second screen: no figure file for {}", sky->name);
+      return;
+    }
+    REXLOG_INFO("Second screen: {} ({})", sky->name, Utf8Path(*path));
+    paths.push_back(*path);
   }
-  REXLOG_INFO("Second screen: {} ({})", sky->name, Utf8Path(*path));
-  OpenMenu(DeviceId::kInvalid, 0, false, false, {*path}, {sky});
+  OpenMenu(DeviceId::kInvalid, 0, false, false, paths, skies);
 }
 
 // Runs `work` on the UI thread (the providers are meant for it) and waits at most two seconds.
@@ -7300,7 +7311,7 @@ std::optional<T> OnUIThread(std::function<T()> work) {
 }
 
 std::string SecondScreenFigures() {
-  // "<id>\t<variant>\t<game>\t<name>\t<element key>\n" for each Skylander this game plays: its own first (the game is
+  // "<id>\t<variant>\t<game>\t<name>\t<element key>\t<bottom id:variant, swappers>\n" for each Skylander this game plays: its own first (the game is
   // the picture folder's name, SharedPicturesDir), then the earlier games' (the catalog is in release
   // order, so the ones before this game's), each in the catalog's order.
   const std::string game = Utf8Path(g_own_pictures_dir.filename());
@@ -7314,9 +7325,17 @@ std::string SecondScreenFigures() {
                break;  // a later game
              }
              if (!SecondScreenCategory(sky.category)) continue;
+             const portal::SwapperHalf half = portal::GetSwapperHalf(sky);
+             if (half == portal::SwapperHalf::kBottom) continue;  // shown with its top
+             const SkylanderInfo* bottom = half == portal::SwapperHalf::kTop ? portal::SwapperPartner(sky) : nullptr;
+             const std::string name = bottom ? std::string(portal::SwapperBaseName(sky)) : FigureName(sky);
              (sky.game == game ? own : earlier) += std::to_string(sky.id) + "\t" + std::to_string(sky.variant) +
-                                                   "\t" + std::string(sky.game) + "\t" + FigureName(sky) +
-                                                   "\t" + ElementKey(ElementOf(sky)) + "\n";
+                                                   "\t" + std::string(sky.game) + "\t" + name +
+                                                   "\t" + ElementKey(ElementOf(sky)) + "\t" +
+                                                   (bottom ? std::to_string(bottom->id) + ":" +
+                                                                 std::to_string(bottom->variant)
+                                                           : std::string()) +
+                                                   "\n";
            }
            return past ? own + earlier : std::string();
          })
@@ -7408,11 +7427,15 @@ extern "C" JNIEXPORT jintArray JNICALL Java_de_pixdel_ssarecomp_SecondScreen_nat
   if (chars) env->ReleaseStringUTFChars(key, chars);
   return ToJava(env, skylanders::SecondScreenArt(std::move(text)));
 }
-extern "C" JNIEXPORT void JNICALL Java_de_pixdel_ssarecomp_SecondScreen_nativeSwapToFigure(JNIEnv*, jclass, jint id,
-                                                                                    jint variant) {
-  if (!skylanders::g_app_context) return;
-  skylanders::g_app_context->CallInUIThread([id, variant] {
-    skylanders::SwapToFigureForPlayer1(uint16_t(id), uint16_t(variant));
-  });
+// The figures to put on together, as {id, variant, id, variant...} (a swapper's top and bottom).
+extern "C" JNIEXPORT void JNICALL Java_de_pixdel_ssarecomp_SecondScreen_nativeSwapToFigures(JNIEnv* env, jclass,
+                                                                                     jintArray figures) {
+  if (!skylanders::g_app_context || !figures) return;
+  const jsize n = env->GetArrayLength(figures);
+  std::vector<jint> values(static_cast<size_t>(n));
+  env->GetIntArrayRegion(figures, 0, n, values.data());
+  std::vector<std::pair<uint16_t, uint16_t>> wanted;
+  for (jsize i = 0; i + 1 < n; i += 2) wanted.emplace_back(uint16_t(values[size_t(i)]), uint16_t(values[size_t(i) + 1]));
+  skylanders::g_app_context->CallInUIThread([wanted] { skylanders::SwapToFiguresForPlayer1(wanted); });
 }
 #endif
