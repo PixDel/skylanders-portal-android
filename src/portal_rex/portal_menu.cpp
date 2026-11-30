@@ -1,4 +1,5 @@
 #include "portal_rex/portal_menu.h"
+#include "portal_rex/utf8_path.h"
 
 #include <algorithm>
 #include <array>
@@ -53,6 +54,13 @@
 #include "portal_rex/png_file.h"
 #include "portal_rex/settings_file.h"
 
+#if defined(__ANDROID__)
+REXCVAR_DEFINE_BOOL(second_screen_portal, true, "UI",
+                    "Android: the portal on a second screen (Ayn Thor), its Skylanders to tap; read by the app at "
+                    "start-up")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+#endif
 REXCVAR_DEFINE_STRING(export_pictures, "", "Launcher",
                       "Write the figure, hat and achievement pictures to this folder and quit; for the "
                       "Core of Light launcher, right after a disc is set up");
@@ -6631,4 +6639,114 @@ void RegisterPortalMenu(rex::ui::ImGuiDrawer* drawer, rex::ui::WindowedAppContex
                         });
 }
 
+
+// --- Second screen (Android: the Ayn Thor's lower screen) ----------------------------------------
+// SSAActivity shows the game's Skylanders on a second display: a tap puts one on the portal for
+// player 1, as a quick swap does (OpenMenu with the figure chosen: the current Skylander lifts, the
+// new one comes on). The figure's newest file in the figures folder is used, so its progress
+// stays; a new file only for a figure never played.
+#if defined(__ANDROID__)
+namespace {
+
+bool SecondScreenCategory(std::string_view category) {
+  static constexpr std::string_view kShown[] = {"Cores",        "Variants",      "Chase Variants", "Giants",
+                                                "LightCores",   "Eon's Elite",   "Trap Masters",   "SuperChargers",
+                                                "Senseis",      "Sensei Variants"};
+  return std::find(std::begin(kShown), std::end(kShown), category) != std::end(kShown);
+}
+
+std::optional<std::filesystem::path> NewestFigureFile(const SkylanderInfo& sky) {
+  namespace fs = std::filesystem;
+  const std::string dir_utf8 = REXCVAR_GET(portal_figures_dir);
+  if (dir_utf8.empty()) return std::nullopt;
+  const fs::path dir = fs::path(std::u8string(dir_utf8.begin(), dir_utf8.end())) / std::string(sky.game);
+  std::error_code ec;
+  std::optional<fs::path> newest;
+  fs::file_time_type newest_time{};
+  for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+    if (!it->is_regular_file(ec)) continue;
+    const std::optional<portal::FigureData> data = portal::LoadFigureFile(it->path());
+    if (!data) continue;
+    const SkylanderInfo* found = SkyOfFile(*data, it->path());
+    if (found != &sky) continue;
+    const fs::file_time_type time = it->last_write_time(ec);
+    if (!newest || time > newest_time) {
+      newest = it->path();
+      newest_time = time;
+    }
+  }
+  return newest;
+}
+
+}  // namespace
+
+// UI thread.
+void SwapToFigureForPlayer1(uint16_t id, uint16_t variant) {
+  const SkylanderInfo* sky = portal::FindSkylander(id, variant);
+  portal::SoftwarePortal* software = GetSoftwarePortal();
+  if (!sky || !software || !g_drawer) return;
+  if (g_menu || menu_input::MenuOpen()) {
+    REXLOG_INFO("Second screen: {} not put on, a menu is open", sky->name);
+    return;
+  }
+  for (int slot : PlayerSkylanderSlots(0)) {
+    if (FigureIn(slot) == sky) return;  // on the portal already
+  }
+  std::optional<std::filesystem::path> path = NewestFigureFile(*sky);
+  if (!path) path = CreateFigureFile(*sky);
+  if (!path) {
+    REXLOG_WARN("Second screen: no figure file for {}", sky->name);
+    return;
+  }
+  REXLOG_INFO("Second screen: {} ({})", sky->name, Utf8Path(*path));
+  OpenMenu(DeviceId::kInvalid, 0, false, false, {*path}, {sky});
+}
+
+std::string SecondScreenFigures() {
+  // "<pictures folder>\n" then "<id>\t<variant>\t<game>\t<name>\n" for each Skylander with a picture.
+  std::string out = Utf8Path(g_own_pictures_dir) + "\n";
+  std::error_code ec;
+  for (const SkylanderInfo& sky : portal::AllSkylanders()) {
+    if (!SecondScreenCategory(sky.category)) continue;
+    char file[32];
+    std::snprintf(file, sizeof(file), "%u-%u.png", unsigned(sky.id), unsigned(sky.variant));
+    if (!std::filesystem::exists(g_own_pictures_dir / file, ec)) continue;
+    out += std::to_string(sky.id) + "\t" + std::to_string(sky.variant) + "\t" + std::string(sky.game) + "\t" +
+           FigureName(sky) + "\n";
+  }
+  return out;
+}
+
+std::string SecondScreenOnPortal() {
+  // "<id>-<variant>" of player 1's Skylanders, space separated.
+  std::string out;
+  for (int slot : PlayerSkylanderSlots(0)) {
+    if (const SkylanderInfo* sky = FigureIn(slot)) {
+      if (!out.empty()) out += ' ';
+      out += std::to_string(sky->id) + "-" + std::to_string(sky->variant);
+    }
+  }
+  return out;
+}
+#endif
+
 }  // namespace skylanders
+
+#if defined(__ANDROID__)
+#include <jni.h>
+
+// SecondScreen.java (see above). Called on Android's main thread.
+extern "C" JNIEXPORT jstring JNICALL Java_de_pixdel_ssarecomp_SecondScreen_nativeSecondScreenFigures(JNIEnv* env, jclass) {
+  return env->NewStringUTF(skylanders::SecondScreenFigures().c_str());
+}
+extern "C" JNIEXPORT jstring JNICALL Java_de_pixdel_ssarecomp_SecondScreen_nativeSecondScreenOnPortal(JNIEnv* env, jclass) {
+  return env->NewStringUTF(skylanders::SecondScreenOnPortal().c_str());
+}
+extern "C" JNIEXPORT void JNICALL Java_de_pixdel_ssarecomp_SecondScreen_nativeSwapToFigure(JNIEnv*, jclass, jint id,
+                                                                                    jint variant) {
+  if (!skylanders::g_app_context) return;
+  skylanders::g_app_context->CallInUIThread([id, variant] {
+    skylanders::SwapToFigureForPlayer1(uint16_t(id), uint16_t(variant));
+  });
+}
+#endif
