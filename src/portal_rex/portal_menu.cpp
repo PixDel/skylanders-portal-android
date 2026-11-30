@@ -6682,7 +6682,7 @@ std::optional<std::filesystem::path> NewestFigureFile(const SkylanderInfo& sky) 
 
 // UI thread.
 // The figures that go on together: one, or a swapper's top and bottom. UI thread.
-void SwapToFiguresForPlayer1(const std::vector<std::pair<uint16_t, uint16_t>>& wanted) {
+void SwapToFiguresForPlayer1(const std::vector<std::pair<uint16_t, uint16_t>>& wanted, int tries) {
   portal::SoftwarePortal* software = GetSoftwarePortal();
   if (!software || !g_drawer || wanted.empty()) return;
   std::vector<const SkylanderInfo*> skies;
@@ -6690,7 +6690,19 @@ void SwapToFiguresForPlayer1(const std::vector<std::pair<uint16_t, uint16_t>>& w
     if (const SkylanderInfo* sky = portal::FindSkylander(id, variant)) skies.push_back(sky);
   }
   if (skies.size() != wanted.size()) return;
-  if (g_menu || menu_input::MenuOpen()) {
+  // The portal menu open (by hand, or the game asking for a figure): a tap on the second screen closes it as B
+  // does (its lifted figure goes back), then puts the tapped one on (the owner's wish, Ayn Thor, 2026-11-30). It
+  // closes on a later UI tick, so this comes back until it's gone.
+  if (g_menu) {
+    if (tries <= 0) {
+      REXLOG_INFO("Second screen: {} not put on, the portal menu stays open", skies.front()->name);
+      return;
+    }
+    menu_input::CloseOpenMenu();
+    g_app_context->CallInUIThreadDeferred([wanted, tries] { SwapToFiguresForPlayer1(wanted, tries - 1); });
+    return;
+  }
+  if (menu_input::MenuOpen()) {
     REXLOG_INFO("Second screen: {} not put on, a menu is open", skies.front()->name);
     return;
   }
@@ -6874,6 +6886,6 @@ extern "C" JNIEXPORT void JNICALL Java_de_pixdel_ssarecomp_SecondScreen_nativeSw
   env->GetIntArrayRegion(figures, 0, n, values.data());
   std::vector<std::pair<uint16_t, uint16_t>> wanted;
   for (jsize i = 0; i + 1 < n; i += 2) wanted.emplace_back(uint16_t(values[size_t(i)]), uint16_t(values[size_t(i) + 1]));
-  skylanders::g_app_context->CallInUIThread([wanted] { skylanders::SwapToFiguresForPlayer1(wanted); });
+  skylanders::g_app_context->CallInUIThread([wanted] { skylanders::SwapToFiguresForPlayer1(wanted, 10); });
 }
 #endif
