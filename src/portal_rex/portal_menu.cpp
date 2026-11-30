@@ -6651,7 +6651,7 @@ namespace {
 bool SecondScreenCategory(std::string_view category) {
   static constexpr std::string_view kShown[] = {"Cores",        "Variants",      "Chase Variants", "Giants",
                                                 "LightCores",   "Eon's Elite",   "Trap Masters",   "SuperChargers",
-                                                "Senseis",      "Sensei Variants", "Swappers"};
+                                                "Senseis",      "Sensei Variants", "Swappers",      "Traps"};
   return std::find(std::begin(kShown), std::end(kShown), category) != std::end(kShown);
 }
 
@@ -6692,6 +6692,15 @@ void SwapToFiguresForPlayer1(const std::vector<std::pair<uint16_t, uint16_t>>& w
   if (skies.size() != wanted.size()) return;
   if (g_menu || menu_input::MenuOpen()) {
     REXLOG_INFO("Second screen: {} not put on, a menu is open", skies.front()->name);
+    return;
+  }
+  if (skies.size() == 1 && IsCompanion(skies.front())) {
+    if (PortalSidekick(0) == skies.front()) return;  // there already
+    std::optional<std::filesystem::path> path = NewestFigureFile(*skies.front());
+    if (!path) path = CreateFigureFile(*skies.front());
+    if (!path) return;
+    REXLOG_INFO("Second screen: companion {} ({})", skies.front()->name, Utf8Path(*path));
+    SetPortalSidekick(0, *path);
     return;
   }
   std::vector<const SkylanderInfo*> on;
@@ -6742,9 +6751,20 @@ std::string SecondScreenFigures() {
              const portal::SwapperHalf half = portal::GetSwapperHalf(sky);
              if (half == portal::SwapperHalf::kBottom) continue;  // shown with its top
              const SkylanderInfo* bottom = half == portal::SwapperHalf::kTop ? portal::SwapperPartner(sky) : nullptr;
-             const std::string name = bottom ? std::string(portal::SwapperBaseName(sky)) : FigureName(sky);
+             std::string name = bottom ? std::string(portal::SwapperBaseName(sky)) : FigureName(sky);
+             const bool companion = sky.category == "Traps";
+             if (companion && sky.game != game) continue;  // only the game that asks for them
+             if (companion) {
+               if (std::optional<std::filesystem::path> file = NewestFigureFile(sky)) {
+                 if (std::optional<portal::FigureData> data = portal::LoadFigureFile(*file)) {
+                   const std::string held = portal::FigureDisplayName(*data);
+                   if (!held.empty() && held != std::string(sky.name)) name = held + " (" + FigureName(sky) + ")";
+                 }
+               }
+             }
              (sky.game == game ? own : earlier) += std::to_string(sky.id) + "\t" + std::to_string(sky.variant) +
-                                                   "\t" + std::string(sky.game) + "\t" + name +
+                                                   "\t" + (companion ? std::string("Traps") : std::string(sky.game)) +
+                                                   "\t" + name +
                                                    "\t" + ElementKey(ElementOf(sky)) + "\t" +
                                                    (bottom ? std::to_string(bottom->id) + ":" +
                                                                  std::to_string(bottom->variant)
@@ -6790,6 +6810,10 @@ std::string SecondScreenOnPortal() {
       if (!out.empty()) out += ' ';
       out += std::to_string(sky->id) + "-" + std::to_string(sky->variant);
     }
+  }
+  if (const SkylanderInfo* sky = PortalSidekick(0)) {
+    if (!out.empty()) out += ' ';
+    out += std::to_string(sky->id) + "-" + std::to_string(sky->variant);
   }
   return out;
 }
