@@ -7300,7 +7300,7 @@ std::optional<T> OnUIThread(std::function<T()> work) {
 }
 
 std::string SecondScreenFigures() {
-  // "<id>\t<variant>\t<game>\t<name>\n" for each Skylander this game plays: its own first (the game is
+  // "<id>\t<variant>\t<game>\t<name>\t<element key>\n" for each Skylander this game plays: its own first (the game is
   // the picture folder's name, SharedPicturesDir), then the earlier games' (the catalog is in release
   // order, so the ones before this game's), each in the catalog's order.
   const std::string game = Utf8Path(g_own_pictures_dir.filename());
@@ -7315,7 +7315,8 @@ std::string SecondScreenFigures() {
              }
              if (!SecondScreenCategory(sky.category)) continue;
              (sky.game == game ? own : earlier) += std::to_string(sky.id) + "\t" + std::to_string(sky.variant) +
-                                                   "\t" + std::string(sky.game) + "\t" + FigureName(sky) + "\n";
+                                                   "\t" + std::string(sky.game) + "\t" + FigureName(sky) +
+                                                   "\t" + ElementKey(ElementOf(sky)) + "\n";
            }
            return past ? own + earlier : std::string();
          })
@@ -7331,6 +7332,19 @@ std::shared_ptr<const FigureImage> SecondScreenPicture(uint16_t id, uint16_t var
              provider = g_image_provider;
            }
            return provider ? provider(id, variant) : nullptr;
+         })
+      .value_or(nullptr);
+}
+
+// One of the game's pictures the menu shows ("element:magic", the element symbols), once it has it.
+std::shared_ptr<const FigureImage> SecondScreenArt(std::string key) {
+  return OnUIThread<std::shared_ptr<const FigureImage>>([key]() -> std::shared_ptr<const FigureImage> {
+           ArtImageProvider provider;
+           {
+             std::lock_guard lock(g_provider_mutex);
+             provider = g_art_provider;
+           }
+           return provider ? provider(key) : nullptr;
          })
       .value_or(nullptr);
 }
@@ -7360,10 +7374,9 @@ extern "C" JNIEXPORT jstring JNICALL Java_de_pixdel_ssarecomp_SecondScreen_nativ
 extern "C" JNIEXPORT jstring JNICALL Java_de_pixdel_ssarecomp_SecondScreen_nativeSecondScreenOnPortal(JNIEnv* env, jclass) {
   return env->NewStringUTF(skylanders::SecondScreenOnPortal().c_str());
 }
-// The picture as {width, height, ARGB pixels...}, or null while the game doesn't have it.
-extern "C" JNIEXPORT jintArray JNICALL Java_de_pixdel_ssarecomp_SecondScreen_nativeFigurePicture(JNIEnv* env, jclass,
-                                                                                          jint id, jint variant) {
-  const auto image = skylanders::SecondScreenPicture(uint16_t(id), uint16_t(variant));
+namespace {
+// {width, height, ARGB pixels...}, or null without a picture.
+jintArray ToJava(JNIEnv* env, const std::shared_ptr<const skylanders::FigureImage>& image) {
   if (!image || image->width <= 0 || image->height <= 0 ||
       image->rgba.size() < size_t(image->width) * image->height * 4) {
     return nullptr;
@@ -7379,6 +7392,21 @@ extern "C" JNIEXPORT jintArray JNICALL Java_de_pixdel_ssarecomp_SecondScreen_nat
   jintArray array = env->NewIntArray(jsize(out.size()));
   if (array) env->SetIntArrayRegion(array, 0, jsize(out.size()), out.data());
   return array;
+}
+}  // namespace
+
+// The figure's picture, or null while the game doesn't have it.
+extern "C" JNIEXPORT jintArray JNICALL Java_de_pixdel_ssarecomp_SecondScreen_nativeFigurePicture(JNIEnv* env, jclass,
+                                                                                          jint id, jint variant) {
+  return ToJava(env, skylanders::SecondScreenPicture(uint16_t(id), uint16_t(variant)));
+}
+// One of the menu's pictures by its key ("element:magic").
+extern "C" JNIEXPORT jintArray JNICALL Java_de_pixdel_ssarecomp_SecondScreen_nativeArtPicture(JNIEnv* env, jclass,
+                                                                                       jstring key) {
+  const char* chars = env->GetStringUTFChars(key, nullptr);
+  std::string text = chars ? chars : "";
+  if (chars) env->ReleaseStringUTFChars(key, chars);
+  return ToJava(env, skylanders::SecondScreenArt(std::move(text)));
 }
 extern "C" JNIEXPORT void JNICALL Java_de_pixdel_ssarecomp_SecondScreen_nativeSwapToFigure(JNIEnv*, jclass, jint id,
                                                                                     jint variant) {
