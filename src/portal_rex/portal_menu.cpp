@@ -6714,17 +6714,24 @@ std::optional<T> OnUIThread(std::function<T()> work) {
 }
 
 std::string SecondScreenFigures() {
-  // "<id>\t<variant>\t<game>\t<name>\n" for each of this game's Skylanders (the game is the picture
-  // folder's name, SharedPicturesDir), in the catalog's order.
+  // "<id>\t<variant>\t<game>\t<name>\n" for each Skylander this game plays: its own first (the game is
+  // the picture folder's name, SharedPicturesDir), then the earlier games' (the catalog is in release
+  // order, so the ones before this game's), each in the catalog's order.
   const std::string game = Utf8Path(g_own_pictures_dir.filename());
   return OnUIThread<std::string>([game] {
-           std::string out;
+           std::string own, earlier;
+           bool past = false;
            for (const SkylanderInfo& sky : portal::AllSkylanders()) {
-             if (sky.game != game || !SecondScreenCategory(sky.category)) continue;
-             out += std::to_string(sky.id) + "\t" + std::to_string(sky.variant) + "\t" + std::string(sky.game) +
-                    "\t" + FigureName(sky) + "\n";
+             if (sky.game == game) {
+               past = true;
+             } else if (past) {
+               break;  // a later game
+             }
+             if (!SecondScreenCategory(sky.category)) continue;
+             (sky.game == game ? own : earlier) += std::to_string(sky.id) + "\t" + std::to_string(sky.variant) +
+                                                   "\t" + std::string(sky.game) + "\t" + FigureName(sky) + "\n";
            }
-           return out;
+           return past ? own + earlier : std::string();
          })
       .value_or(std::string());
 }
