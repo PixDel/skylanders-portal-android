@@ -66,6 +66,15 @@ void ToggleFpsWindow() {
   rex::ui::ProcessKeyEvent(event);
 }
 
+// HUD off (NativeXRenderer D169, screenshots): the native renderer leaves out what the game draws over its
+// finished scene. Not saved: a switch for the moment, F11 or the menu's row.
+bool CanHideHud() { return rex::cvar::GetFlagInfo("native_x_renderer_hide_hud") != nullptr; }
+void ToggleHud() {
+  if (!CanHideHud()) return;
+  const bool hidden = rex::cvar::GetFlagByName("native_x_renderer_hide_hud") == "true";
+  rex::cvar::SetFlagByName("native_x_renderer_hide_hud", hidden ? "false" : "true");
+}
+
 }  // namespace
 
 REXCVAR_DEFINE_UINT32(restart_wait_pid, 0, "Launcher",
@@ -1578,6 +1587,9 @@ void RegisterSettingsMenu(rex::ui::ImGuiDrawer* drawer, rex::ui::WindowedAppCont
                                    OpenSettingsMenu();
                                  });
                                });
+  rex::ui::RegisterBind("bind_hide_hud", "F11", "Hide or show the game's HUD (native renderer)", [] {
+    if (!g_menu) ToggleHud();
+  });
   // With the menu open, F4 is read by the menu itself (like B, so unsaved changes are asked about).
   rex::ui::RegisterBind("bind_settings_menu", "F4", "Open or close the settings menu", [] {
     if (g_menu) return;
@@ -1721,6 +1733,25 @@ void AddQuitSettings(SettingsPage& page) {
   fps.help_de = "Zeigt oben links die Bildrate des Spiels. F3 schaltet sie im Spiel auch um.";
 #endif
   page.settings.push_back(std::move(fps));
+  if (CanHideHud()) {
+    Setting hud;
+    hud.en = "Hide / show the HUD";
+    hud.de = "HUD aus- / einblenden";
+#if defined(__ANDROID__)
+    hud.help_en = "For screenshots: the game's picture without its displays, dialogs and menus (native renderer).\n"
+                  "Again here to bring them back. Not saved.";
+    hud.help_de = "F\xC3\xBCr Screenshots: das Spielbild ohne Anzeigen, Textboxen und Men\xC3\xBCs (nativer Renderer).\n"
+                  "Nochmal hier, um sie zur\xC3\xBC" "ckzuholen. Wird nicht gespeichert.";
+#else
+    hud.help_en = "For screenshots: the game's picture without its displays, dialogs and menus (native renderer).\n"
+                  "F11 switches it in the game too. Not saved.";
+    hud.help_de = "F\xC3\xBCr Screenshots: das Spielbild ohne Anzeigen, Textboxen und Men\xC3\xBCs (nativer Renderer).\n"
+                  "F11 schaltet es im Spiel auch um. Wird nicht gespeichert.";
+#endif
+    hud.enabled_by = "native_x_renderer";
+    hud.action = [] { ToggleHud(); };
+    page.settings.push_back(std::move(hud));
+  }
 #if !defined(__ANDROID__)
   // Not on Android: the note is picked up by Core of Light, a Windows program.
   // Problem melden (problem_note.h): the picture of this moment, the kind of problem, a few words.
