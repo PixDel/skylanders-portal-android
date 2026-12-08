@@ -62,10 +62,34 @@
 #include "portal_rex/soul_gems.h"
 
 #if defined(__ANDROID__)
+#include <jni.h>
+#include <SDL3/SDL_system.h>
+
 REXCVAR_DEFINE_BOOL(second_screen_portal, true, "UI",
                     "Android: the portal on a second screen (Ayn Thor), its Skylanders to tap; read by the app at "
-                    "start-up")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+                    "start-up, and changed live from the settings menu")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+namespace {
+// The settings menu turns it on or off while the game runs: the activity shows or lets go of the second screen
+// (SSAActivity.setSecondScreen), so another app can use it. Called on the thread that changes the setting.
+const bool g_second_screen_live = [] {
+  rex::cvar::RegisterChangeCallback("second_screen_portal", [](std::string_view, std::string_view value) {
+    JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+    jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
+    if (!env || !activity) return;
+    jclass cls = env->GetObjectClass(activity);
+    jmethodID method = cls ? env->GetMethodID(cls, "setSecondScreen", "(Z)V") : nullptr;
+    if (method) {
+      env->CallVoidMethod(activity, method, jboolean(value == "true" || value == "1"));
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (cls) env->DeleteLocalRef(cls);
+    env->DeleteLocalRef(activity);
+  });
+  return true;
+}();
+}  // namespace
 
 #endif
 REXCVAR_DEFINE_STRING(export_pictures, "", "Launcher",
@@ -7374,6 +7398,82 @@ std::string SecondScreenFigures() {
       .value_or(std::string());
 }
 
+std::string SecondScreenLibrary() {
+  // The portal menu's own tabs for player 1 (Library::Build), so the second screen sorts and groups as it does:
+  //   T <kind: recent|favourites|game> <title> <game>
+  //   R <element key, empty for none (traps)>
+  //   C <character name> <element key> <the version shown on its card> <favourite 0|1>
+  //   V <id> <variant> <bottom "id:variant" for a swapper, else empty> <name>   (the character's versions)
+  //   E <"id:variant" of each figure, joined by ","> <name>                       (a Recent entry)
+  // Magic items stay off (the second screen puts Skylanders on). Fields tab-separated, one line each.
+  return OnUIThread<std::string>([] {
+           Library library;
+           library.Build(0);
+           const std::vector<Character>& characters = library.characters();
+           auto clean = [](std::string text) {
+             for (char& c : text) {
+               if (c == '\t' || c == '\n' || c == '\r') c = ' ';
+             }
+             return text;
+           };
+           auto key = [](const SkylanderInfo* sky) {
+             return std::to_string(sky->id) + ":" + std::to_string(sky->variant);
+           };
+           std::string out;
+           for (const Tab& tab : library.tabs()) {
+             if (tab.items) continue;
+             const char* kind = tab.recent ? "recent" : tab.favourites ? "favourites" : "game";
+             const std::string title = tab.game.empty() ? tab.title : std::string(GameShortName(tab.game));
+             out += std::string("T\t") + kind + "\t" + clean(title) + "\t" + tab.game + "\n";
+             if (tab.recent) {
+               for (const RecentEntry& entry : library.recent()) {
+                 std::string figures, name;
+                 for (const SkylanderInfo* sky : entry.figures) {
+                   if (!figures.empty()) figures += ",";
+                   figures += key(sky);
+                 }
+                 const SkylanderInfo* top = entry.figures.front();
+                 if (entry.figures.size() > 1 && portal::GetSwapperHalf(*top) != portal::SwapperHalf::kNone &&
+                     portal::SwapperPartner(*top) == entry.figures[1]) {
+                   name = portal::SwapperBaseName(*top);
+                 } else {
+                   for (const SkylanderInfo* sky : entry.figures) name += (name.empty() ? "" : " + ") + FigureName(*sky);
+                 }
+                 out += "E\t" + figures + "\t" + clean(name) + "\n";
+               }
+               continue;
+             }
+             for (size_t r = 0; r < tab.rows.size(); ++r) {
+               out += "R\t" + (r < tab.elements.size() ? ElementKey(tab.elements[r]) : std::string()) + "\n";
+               for (size_t index : tab.rows[r]) {
+                 const Character& character = characters[index];
+                 if (character.item || character.versions.empty()) continue;
+                 size_t lead = 0;
+                 for (size_t v = 0; v < character.versions.size(); ++v) {
+                   if (!tab.game.empty() && character.versions[v].sky->game == tab.game) {
+                     lead = v;
+                     break;
+                   }
+                 }
+                 const Element element = character.element != Element::kNone
+                                             ? character.element
+                                             : ElementOf(*character.versions.front().sky);
+                 out += "C\t" + clean(character.name) + "\t" + ElementKey(element) + "\t" + std::to_string(lead) +
+                        "\t" + (library.IsFavourite(character.name) ? "1" : "0") + "\n";
+                 for (const Version& version : character.versions) {
+                   std::string name = version.bottom ? std::string(portal::SwapperBaseName(*version.sky))
+                                                     : FigureName(*version.sky);
+                   out += "V\t" + std::to_string(version.sky->id) + "\t" + std::to_string(version.sky->variant) +
+                          "\t" + (version.bottom ? key(version.bottom) : std::string()) + "\t" + clean(name) + "\n";
+                 }
+               }
+             }
+           }
+           return out;
+         })
+      .value_or(std::string());
+}
+
 // The figure's picture from the game (the menu's image provider), once the game has it.
 std::shared_ptr<const FigureImage> SecondScreenPicture(uint16_t id, uint16_t variant) {
   return OnUIThread<std::shared_ptr<const FigureImage>>([id, variant]() -> std::shared_ptr<const FigureImage> {
@@ -7425,6 +7525,9 @@ std::string SecondScreenOnPortal() {
 // SecondScreen.java (see above). Called on Android's main thread.
 extern "C" JNIEXPORT jstring JNICALL Java_de_pixdel_ssarecomp_SecondScreen_nativeSecondScreenFigures(JNIEnv* env, jclass) {
   return env->NewStringUTF(skylanders::SecondScreenFigures().c_str());
+}
+extern "C" JNIEXPORT jstring JNICALL Java_de_pixdel_ssarecomp_SecondScreen_nativeSecondScreenLibrary(JNIEnv* env, jclass) {
+  return env->NewStringUTF(skylanders::SecondScreenLibrary().c_str());
 }
 extern "C" JNIEXPORT jstring JNICALL Java_de_pixdel_ssarecomp_SecondScreen_nativeSecondScreenOnPortal(JNIEnv* env, jclass) {
   return env->NewStringUTF(skylanders::SecondScreenOnPortal().c_str());
