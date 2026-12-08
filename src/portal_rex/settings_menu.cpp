@@ -739,6 +739,9 @@ bool ApplyLater(const Setting& s) {
 // Changed this session (saved or not) and only applied at the next start.
 bool Pending(const Setting& s) {
   if (!ApplyLater(s) || s.cvar.empty()) return false;
+  // Only what the player changed here: a value the game itself sets while it runs (scene_size from the
+  // scene hook, the launcher's arguments) is no change of theirs, and asked for a restart at every save.
+  if (!g_state.stored.contains(s.cvar) && !g_state.edits.contains(s.cvar)) return false;
   auto startup = g_state.startup.find(s.cvar);
   return startup != g_state.startup.end() && !SameValue(ValueOf(s.cvar), startup->second);
 }
