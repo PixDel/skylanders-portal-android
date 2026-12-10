@@ -6823,6 +6823,13 @@ void WriteUpgradeCache(const std::filesystem::path& dir) {
 
 // The picture folder StartFigurePictureCache was given, for OtherGamePicture. UI thread.
 std::filesystem::path g_own_pictures_dir;
+// The same for other threads (the second screen's pictures, SecondScreenPicture).
+std::mutex g_folder_pictures_mutex;
+std::filesystem::path g_folder_pictures_dir;
+void SetFolderPicturesDir(const std::filesystem::path& dir) {
+  std::lock_guard lock(g_folder_pictures_mutex);
+  g_folder_pictures_dir = dir;
+}
 std::map<uint32_t, std::shared_ptr<const FigureImage>> g_other_pictures;  // also the misses
 
 std::shared_ptr<const FigureImage> OtherGamePicture(uint16_t id, uint16_t variant) {
@@ -6916,6 +6923,7 @@ void StartFigurePictureCache(std::filesystem::path dir, int pictures_version) {
     }).detach();
   }
   g_own_pictures_dir = dir;
+  SetFolderPicturesDir(dir);
   // The achievements go into the same folder (achievements_ui.h).
   StartAchievementCache(dir);
   std::thread([dir, pictures_version] {
@@ -7474,8 +7482,53 @@ std::string SecondScreenLibrary() {
       .value_or(std::string());
 }
 
-// The figure's picture from the game (the menu's image provider), once the game has it.
+namespace {
+// The second screen's pictures read from the picture folders (StartFigurePictureCache), the misses too: the game has
+// a picture only once it has loaded it, some seconds after each start; the folder has it from the last run on, and is
+// read on the second screen's own thread, without waiting for the game's.
+std::map<std::string, std::shared_ptr<const FigureImage>> g_folder_pictures;
+
+std::filesystem::path FolderPicturesDir() {
+  std::lock_guard lock(g_folder_pictures_mutex);
+  return g_folder_pictures_dir;
+}
+
+std::shared_ptr<const FigureImage> FolderPicture(const std::filesystem::path& file) {
+  const std::u8string u8 = file.u8string();
+  const std::string key(u8.begin(), u8.end());
+  {
+    std::lock_guard lock(g_folder_pictures_mutex);
+    if (auto it = g_folder_pictures.find(key); it != g_folder_pictures.end()) return it->second;
+  }
+  std::shared_ptr<FigureImage> image;
+  std::error_code ec;
+  if (std::filesystem::exists(file, ec)) {
+    image = std::make_shared<FigureImage>();
+    if (!ReadPng(file, image->width, image->height, image->rgba)) image.reset();
+  }
+  std::lock_guard lock(g_folder_pictures_mutex);
+  g_folder_pictures.emplace(key, image);
+  return image;
+}
+}  // namespace
+
+// The figure's picture: the one in this game's picture folder from an earlier run, else another game's (the newest
+// game first), else the game's (the menu's image provider, once it has loaded it; that waits for the game's thread).
 std::shared_ptr<const FigureImage> SecondScreenPicture(uint16_t id, uint16_t variant) {
+  const std::filesystem::path dir = FolderPicturesDir();
+  if (!dir.empty()) {
+    char name[32];
+    std::snprintf(name, sizeof(name), "%u-%u.png", unsigned(id), unsigned(variant));
+    if (auto own = FolderPicture(dir / name)) return own;
+    static constexpr std::string_view kGames[] = {"Imaginators", "SuperChargers", "Trap Team",
+                                                  "Swap Force", "Giants", "Spyro's Adventure"};
+    for (const std::string_view game : kGames) {
+      const std::filesystem::path other =
+          dir.parent_path() / std::filesystem::path(std::u8string(game.begin(), game.end()));
+      if (other == dir) continue;
+      if (auto found = FolderPicture(other / name)) return found;
+    }
+  }
   return OnUIThread<std::shared_ptr<const FigureImage>>([id, variant]() -> std::shared_ptr<const FigureImage> {
            FigureImageProvider provider;
            {
@@ -7487,8 +7540,13 @@ std::shared_ptr<const FigureImage> SecondScreenPicture(uint16_t id, uint16_t var
       .value_or(nullptr);
 }
 
-// One of the game's pictures the menu shows ("element:magic", the element symbols), once it has it.
+// One of the game's pictures the menu shows ("element:magic", the element symbols): the one the picture folder kept
+// ("element-magic.png"), else the game's.
 std::shared_ptr<const FigureImage> SecondScreenArt(std::string key) {
+  const std::filesystem::path dir = FolderPicturesDir();
+  if (!dir.empty() && key.starts_with("element:")) {
+    if (auto kept = FolderPicture(dir / ("element-" + key.substr(8) + ".png"))) return kept;
+  }
   return OnUIThread<std::shared_ptr<const FigureImage>>([key]() -> std::shared_ptr<const FigureImage> {
            ArtImageProvider provider;
            {

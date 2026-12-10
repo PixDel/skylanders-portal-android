@@ -1199,8 +1199,9 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
     if (!page) return;
     const float row_h = S(64), gap = S(8);
     const size_t visible = std::max<size_t>(1, size_t((b.y - a.y + gap) / (row_h + gap)));
+    // A finger dragged over the rows scrolls them (Android's touch screen; the mouse too).
     ScrollList(scroll_, followed_row_, wheel_, row_, visible, page->settings.size(),
-               !confirm_ && !ask_);
+               !confirm_ && !ask_ && listen_cvar_.empty(), a, b, row_h + gap);
     for (size_t i = scroll_; i < page->settings.size() && i < scroll_ + visible; ++i) {
       const Setting& s = page->settings[i];
       const ImVec2 r0{a.x, a.y + (i - scroll_) * (row_h + gap)}, r1{b.x, r0.y + row_h};
@@ -1235,7 +1236,7 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
         const char* go = Tr("Open", "\xC3\x96" "ffnen");
         const ImVec2 ts = TextSize(BoldFont(), S(21), go);
         Label(dl, BoldFont(), S(21), {r1.x - S(24) - ts.x, r0.y + S(19)}, kGold, go);
-        if (!confirm_ && !ask_ && ImGui::IsMouseHoveringRect(r0, r1) && ImGui::IsMouseClicked(0)) {
+        if (!confirm_ && !ask_ && ImGui::IsMouseHoveringRect(r0, r1) && Tapped()) {
           RunAction(s);
           return;
         }
@@ -1295,8 +1296,7 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
                                {c.x - dir * w + dir * S(1), c.y + h}};
         dl->AddPolyline(pts, 3, arrow, 0, S(3));
       }
-      if (!confirm_ && !ask_ && listen_cvar_.empty() && ImGui::IsMouseHoveringRect(v0, v1) &&
-          ImGui::IsMouseClicked(0)) {
+      if (!confirm_ && !ask_ && listen_cvar_.empty() && ImGui::IsMouseHoveringRect(v0, v1) && Tapped()) {
         row_ = i;
         if (s.key_bind) {
           listen_cvar_ = s.cvar;

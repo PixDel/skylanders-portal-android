@@ -622,6 +622,54 @@ void ScrollList(size_t& first, size_t& followed, float& wheel, size_t chosen, si
   first = static_cast<size_t>(std::clamp(top, 0LL, last));
 }
 
+namespace {
+// The drag that scrolls a list (ScrollList with an area): the list it holds, where it started, whether it moved the
+// list. `scrolled` stays set until the frame after the button is let go, so that release isn't a tap (Tapped).
+struct ListDrag {
+  const size_t* list = nullptr;
+  float start_y = 0.0f;
+  size_t start_first = 0;
+  bool scrolled = false;
+  int released_frame = -1;
+} g_list_drag;
+}  // namespace
+
+void ScrollList(size_t& first, size_t& followed, float& wheel, size_t chosen, size_t visible,
+                size_t total, bool wheel_on, ImVec2 a, ImVec2 b, float pitch) {
+  const ImGuiIO& io = ImGui::GetIO();
+  ListDrag& d = g_list_drag;
+  if (wheel_on && pitch > 0.0f && ImGui::IsMouseClicked(0) && ImGui::IsMouseHoveringRect(a, b)) {
+    d.list = &first;
+    d.start_y = io.MousePos.y;
+    d.start_first = first;
+    d.scrolled = false;
+  }
+  if (d.list == &first) {
+    if (!wheel_on || !io.MouseDown[0]) {
+      d.list = nullptr;
+      if (d.scrolled) d.released_frame = ImGui::GetFrameCount();
+    } else {
+      const float dy = io.MousePos.y - d.start_y;
+      if (!d.scrolled && std::fabs(dy) > pitch * 0.25f) d.scrolled = true;
+      if (d.scrolled) {
+        const long long last = total > visible ? static_cast<long long>(total - visible) : 0;
+        const long long top = static_cast<long long>(d.start_first) - std::llround(dy / pitch);
+        first = static_cast<size_t>(std::clamp(top, 0LL, last));
+        followed = chosen;  // the row under the finger changes as it moves: not followed
+        return;
+      }
+    }
+  }
+  ScrollList(first, followed, wheel, chosen, visible, total, wheel_on);
+}
+
+bool Tapped() {
+  if (!ImGui::IsMouseReleased(0)) return false;
+  const ListDrag& d = g_list_drag;
+  if (d.list && d.scrolled) return false;
+  return !(d.scrolled && d.released_frame >= ImGui::GetFrameCount() - 1);
+}
+
 void FadeVertices(ImDrawList* dl, int first_vertex, float alpha) {
   alpha = std::clamp(alpha, 0.0f, 1.0f);
   if (alpha >= 1.0f) return;
