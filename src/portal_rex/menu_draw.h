@@ -83,6 +83,15 @@ ImTextureID GameArtTexture(const std::string& key);
 void ScrollList(size_t& first, size_t& followed, float& wheel, size_t chosen, size_t visible,
                 size_t total, bool wheel_on);
 
+// ScrollList, and a finger (or the mouse) dragged up or down over the list's area [a, b] moves it a row per
+// `pitch` pixels, like a phone's list. While a drag moves the list the hovered row doesn't pull it back. UI thread.
+void ScrollList(size_t& first, size_t& followed, float& wheel, size_t chosen, size_t visible,
+                size_t total, bool wheel_on, ImVec2 a, ImVec2 b, float pitch);
+
+// A tap: the mouse button let go (a finger lifted) without a drag that scrolled a list (above). For a list's rows,
+// which act on the tap and not on the press, so that a drag that starts on a row only scrolls. UI thread.
+bool Tapped();
+
 // Multiplies the alpha of every vertex drawn into `dl` since `first_vertex` (a fade-in).
 void FadeVertices(ImDrawList* dl, int first_vertex, float alpha);
 
