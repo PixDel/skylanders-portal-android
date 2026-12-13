@@ -1,6 +1,7 @@
 #include "portal_rex/settings_menu.h"
 
 #include <algorithm>
+#include <array>
 #if defined(__ANDROID__)
 #include <jni.h>
 #include <SDL3/SDL_system.h>
@@ -965,12 +966,14 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
     }
     if (a.save) {
       Save();
-      // A saved change that only applies at the next start: offer the restart right away.
+      // A saved change that only applies at the next start: it stays saved; a restart now is offered, "later" first
+      // (the owner, 2026-12-13: finish the level, the change comes with the next start).
       if (AnyPending() && CanRestartGame()) {
         ask_ = true;
-        ask_choice_ = 0;
-        ask_en_ = "Restart now to apply?";
-        ask_de_ = "Jetzt neu starten, damit es wirkt?";
+        ask_choice_ = 1;
+        ask_en_ = "Applies from the next start";
+        ask_de_ = "Gilt ab dem n\xC3\xA4" "chsten Start";
+        ask_options_ = {Tr("Restart now", "Jetzt neu starten"), Tr("Later (stays saved)", "Sp\xC3\xA4ter (bleibt gespeichert)")};
         ask_action_ = [] { RestartGame(); };
       }
       return;
@@ -1091,6 +1094,7 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
     if (!s.confirm_en.empty()) {
       ask_ = true;
       ask_choice_ = 1;  // "No" first: A twice by mistake doesn't quit the game
+      ask_options_ = {nullptr, nullptr};
       ask_en_ = s.confirm_en;
       ask_de_ = s.confirm_de;
       ask_action_ = s.action;
@@ -1118,6 +1122,10 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
     OutlinedLabel(dl, TitleFont(), S(36), {a.x + S(36), a.y + S(28)}, kGold, Tr(ask_en_, ask_de_),
                   S(2));
     const char* options[2] = {Tr("Yes", "Ja"), Tr("No", "Nein")};
+    if (ask_options_[0]) {
+      options[0] = ask_options_[0];
+      options[1] = ask_options_[1];
+    }
     float y = a.y + S(110);
     for (int i = 0; i < 2; ++i) {
       const ImVec2 r0{a.x + S(36), y}, r1{b.x - S(36), y + S(60)};
@@ -1600,6 +1608,7 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
   std::string listen_cvar_;        // a key row waiting for its key (Setting::key_bind)
   int ask_choice_ = 1;
   std::string ask_en_, ask_de_;
+  std::array<const char*, 2> ask_options_{};  // the answers' own words (else yes / no)
   std::function<void()> ask_action_;
   std::function<void()> pending_action_;  // an action row waiting for the menu to close
   Clock::time_point created_ = Clock::now();
