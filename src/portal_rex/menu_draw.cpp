@@ -746,6 +746,8 @@ bool OverRow(ImVec2 a, ImVec2 b, ImVec2 list_a, ImVec2 list_b) {
 
 bool Tapped() {
   if (!ImGui::IsMouseReleased(0)) return false;
+  // Let go far from where it went down: a swipe (Android's back gesture from the edge too), no tap.
+  if (ImGui::GetIO().MouseDragMaxDistanceSqr[0] > 32.0f * 32.0f) return false;
   const ListDrag& d = g_list_drag;
   if (d.list && d.scrolled) return false;
   if (d.scrolled && d.released_frame >= ImGui::GetFrameCount() - 1) return false;
