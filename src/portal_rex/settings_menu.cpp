@@ -1063,7 +1063,8 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
       if (ImGui::IsMouseHoveringRect(r0, r1)) {
         const ImGuiIO& io = ImGui::GetIO();
         if (io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f) ask_choice_ = i;
-        if (ImGui::IsMouseClicked(0)) {
+        if (Tapped()) {  // on the lift, as the rows: a press here let the lift hit the row below
+          dialog_tap_frame_ = ImGui::GetFrameCount();
           ChooseAsk(i);
           return;
         }
@@ -1098,7 +1099,8 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
       if (ImGui::IsMouseHoveringRect(r0, r1)) {
         const ImGuiIO& io = ImGui::GetIO();
         if (io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f) confirm_choice_ = i;
-        if (ImGui::IsMouseClicked(0)) {
+        if (Tapped()) {  // on the lift, as the rows: a press here let the lift hit the row below
+          dialog_tap_frame_ = ImGui::GetFrameCount();
           ChooseConfirm(i);
           return;
         }
@@ -1125,7 +1127,8 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
       if (active) dl->AddRect(t0, t1, Rgba(255, 240, 190), S(23), 0, S(2));
       Label(dl, BoldFont(), S(22), {t0.x + S(20), CapCentredY(t0.y + h / 2, S(22))},
             active ? kInk : kDim, title);
-      if (!confirm_ && !ask_ && ImGui::IsMouseHoveringRect(t0, t1) && ImGui::IsMouseClicked(0)) {
+      if (!confirm_ && !ask_ && ImGui::GetFrameCount() != dialog_tap_frame_ && ImGui::IsMouseHoveringRect(t0, t1) &&
+          ImGui::IsMouseClicked(0)) {
         page_ = i;
         row_ = 0;
         scroll_ = {};  // the new page from its top
@@ -1154,7 +1157,7 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
       const bool active = i == row_;
       if (!confirm_ && !ask_) {
         if (MouseHovers(r0, r1, a, b)) row_ = i;
-        if (OverRow(r0, r1, a, b) && Tapped()) row_ = i;  // a tap on the row chooses it (its help shows)
+        if (!confirm_ && !ask_ && ImGui::GetFrameCount() != dialog_tap_frame_ && OverRow(r0, r1, a, b) && Tapped()) row_ = i;  // a tap on the row chooses it (its help shows)
       }
       const bool enabled = Enabled(s);
       const ImU32 greyed = Rgba(255, 255, 255, 90);
@@ -1170,7 +1173,7 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
         const char* go = Tr("Open", "\xC3\x96" "ffnen");
         const ImVec2 ts = TextSize(BoldFont(), S(21), go);
         Label(dl, BoldFont(), S(21), {r1.x - S(24) - ts.x, r0.y + S(19)}, kGold, go);
-        if (!confirm_ && !ask_ && OverRow(r0, r1, a, b) && Tapped()) {
+        if (!confirm_ && !ask_ && ImGui::GetFrameCount() != dialog_tap_frame_ && OverRow(r0, r1, a, b) && Tapped()) {
           RunAction(s);
           return;
         }
@@ -1202,7 +1205,8 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
       const ImU32 arrow = active ? kGold : Rgba(255, 255, 255, 90);
       Label(dl, BoldFont(), S(24), {v0.x + S(12), v0.y + S(5)}, arrow, "<");
       Label(dl, BoldFont(), S(24), {v1.x - S(26), v0.y + S(5)}, arrow, ">");
-      if (!confirm_ && !ask_ && listen_cvar_.empty() && OverRow(v0, v1, a, b) && Tapped()) {
+      if (!confirm_ && !ask_ && ImGui::GetFrameCount() != dialog_tap_frame_ && listen_cvar_.empty() &&
+          OverRow(v0, v1, a, b) && Tapped()) {
         row_ = i;
         if (s.key_bind) {
           listen_cvar_ = s.cvar;
@@ -1495,7 +1499,8 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
   std::string listen_cvar_;        // a key row waiting for its key (Setting::key_bind)
   int ask_choice_ = 1;
   std::string ask_en_, ask_de_;
-  std::array<const char*, 2> ask_options_{};  // the answers' own words (else yes / no)
+  std::array<const char*, 2> ask_options_{};
+  int dialog_tap_frame_ = -1;  // the frame a question took a tap: the rows below don't take it too  // the answers' own words (else yes / no)
   std::function<void()> ask_action_;
   std::function<void()> pending_action_;  // an action row waiting for the menu to close
   Clock::time_point created_ = Clock::now();
