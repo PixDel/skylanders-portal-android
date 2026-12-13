@@ -114,4 +114,8 @@ void WaitForRestartedInstance();
 // file's own value. Call first thing in OnPreSetup.
 void ResolutionFromScreenIfAutomatic();
 
+// "Arrange" for the on-screen controls (Android): every button and the stick dragged where the thumbs want them
+// (rex::input::touch::StartLayoutEdit), kept in touch_layout.
+Setting TouchLayoutSetting();
+
 }  // namespace skylanders

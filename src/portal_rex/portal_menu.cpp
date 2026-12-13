@@ -3997,6 +3997,7 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
         if (MouseSelects(a, b) && ImGui::IsMouseHoveringRect(list0, list1, false)) selected_ = i;
         if (OverRow(a, b, list0, list1) && Tapped()) {
           selected_ = i;
+          card_tap_frame_ = ImGui::GetFrameCount();
           Activate();
         }
       }
@@ -4510,7 +4511,8 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
       const bool active = i == choice_;
       if (state_ == State::kChoosing) {
         if (MouseSelects(r0, r1) && ImGui::IsMouseHoveringRect(list0, list1, false)) choice_ = i;
-        if (OverRow(r0, r1, list0, list1) && Tapped()) {
+        // Not the tap that opened this list (on the card under it): that took the first version at once.
+        if (OverRow(r0, r1, list0, list1) && Tapped() && ImGui::GetFrameCount() != card_tap_frame_) {
           ConfirmChoice(choice);
           return;
         }
@@ -5161,6 +5163,7 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
   std::vector<Choice> choices_;
   size_t choice_ = 0;
   ListScroll choice_scroll_;  // the versions' (ScrollRows)
+  int card_tap_frame_ = -1;    // the frame a tap took a card (its versions' list ignores that tap)
   BuildHalf build_[2];  // the top grid, the bottom grid
   int build_focus_ = 0;
   std::optional<RecentEntry> build_keep_;  // the recent entry the builder changes
