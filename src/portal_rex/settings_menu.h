@@ -128,4 +128,8 @@ void ResolutionFromScreenIfAutomatic();
 // then opens on the main one).
 Setting MonitorSetting();
 
+// "Arrange" for the on-screen controls (Android): every button and the stick dragged where the thumbs want them
+// (rex::input::touch::StartLayoutEdit), kept in touch_layout.
+Setting TouchLayoutSetting();
+
 }  // namespace skylanders

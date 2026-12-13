@@ -39,6 +39,7 @@
 #include <rex/cvar.h>
 #include <rex/input/device.h>
 #include <rex/input/input.h>
+#include <rex/input/touch/touch_input_driver.h>
 #include <rex/logging.h>
 #include <rex/ui/imgui_dialog.h>
 #include <rex/ui/imgui_drawer.h>
@@ -2181,6 +2182,24 @@ Setting MonitorSetting() {
     monitor.options.push_back({number, number + ": not connected", number + ": nicht angeschlossen"});
   }
   return monitor;
+}
+
+Setting TouchLayoutSetting() {
+  Setting layout;
+  layout.en = "On-screen controls: arrange";
+  layout.de = "Bildschirm-Steuerung: anordnen";
+  layout.help_en = "Drag each button (A, B, X and Y one by one too) and the stick where your thumbs want them. "
+                   "Done keeps them there, Default puts them all back, Android's Back leaves them as they were.";
+  layout.help_de = "Zieh jede Taste (auch A, B, X und Y einzeln) und den Stick dorthin, wo deine Daumen sie haben "
+                   "wollen. Fertig beh\xC3\xA4lt sie dort, Standard stellt alle zur\xC3\xBC" "ck, Androids Zur\xC3\xBC" "ck "
+                   "l\xC3\xA4sst sie, wie sie waren.";
+  layout.options = {{"", "Arrange", "Anordnen"}};
+  layout.action = [] {
+    rex::input::touch::StartLayoutEdit([path = g_state.config_path](const std::string& value) {
+      StoreSetting(path, "touch_layout", value);
+    });
+  };
+  return layout;
 }
 
 }  // namespace skylanders
