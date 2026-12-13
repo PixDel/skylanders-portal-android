@@ -663,11 +663,95 @@ void ScrollList(size_t& first, size_t& followed, float& wheel, size_t chosen, si
   ScrollList(first, followed, wheel, chosen, visible, total, wheel_on);
 }
 
+namespace {
+// The finger (or mouse) that holds a ListScroll: where it was last frame, whether it scrolled yet. `scrolled`
+// stays until the frame after the release, so that release isn't a tap (Tapped).
+struct RowsDrag {
+  const ListScroll* list = nullptr;
+  float start_y = 0.0f, last_y = 0.0f;
+  bool scrolled = false;
+  int released_frame = -1;
+} g_rows_drag;
+}  // namespace
+
+size_t ScrollRows(ListScroll& s, size_t chosen, size_t total, float pitch, ImVec2 a, ImVec2 b, bool on) {
+  const ImGuiIO& io = ImGui::GetIO();
+  RowsDrag& d = g_rows_drag;
+  const float view = b.y - a.y;
+  const float dt = std::max(io.DeltaTime, 1.0f / 240.0f);
+  const float max_pos = std::max(0.0f, float(total) * pitch - view);
+  if (on && pitch > 0.0f && ImGui::IsMouseClicked(0) && ImGui::IsMouseHoveringRect(a, b, false)) {
+    d.list = &s;
+    d.start_y = d.last_y = io.MousePos.y;
+    d.scrolled = false;
+    s.velocity = 0.0f;  // a finger stops a gliding list
+  }
+  if (d.list == &s) {
+    if (!on || !io.MouseDown[0]) {
+      d.list = nullptr;
+      if (d.scrolled) {
+        d.released_frame = ImGui::GetFrameCount();
+        if (std::fabs(s.velocity) < 60.0f) s.velocity = 0.0f;
+      }
+    } else {
+      // A few pixels of slack, so that a tap that wobbles stays a tap.
+      if (!d.scrolled && std::fabs(io.MousePos.y - d.start_y) > std::max(8.0f, pitch * 0.12f)) {
+        d.scrolled = true;
+        d.last_y = io.MousePos.y;
+      }
+      if (d.scrolled) {
+        const float dy = io.MousePos.y - d.last_y;
+        d.last_y = io.MousePos.y;
+        s.pos -= dy;
+        s.velocity = 0.6f * s.velocity + 0.4f * (-dy / dt);
+        s.followed = chosen;  // the choice stays; the list doesn't jump back to it
+      }
+    }
+  } else if (s.velocity != 0.0f) {
+    s.pos += s.velocity * dt;
+    s.velocity *= std::exp(-4.0f * dt);
+    if (std::fabs(s.velocity) < 20.0f) s.velocity = 0.0f;
+  }
+  if (on && io.MouseWheel != 0.0f && ImGui::IsMouseHoveringRect(a, b, false)) {
+    s.pos -= io.MouseWheel * pitch;
+    s.velocity = 0.0f;
+  }
+  if (chosen != s.followed) {
+    s.followed = chosen;
+    const float top = float(chosen) * pitch;
+    if (top < s.pos) s.pos = top;
+    if (top + pitch > s.pos + view) s.pos = top + pitch - view;
+    s.velocity = 0.0f;
+  }
+  if (s.pos < 0.0f || s.pos > max_pos) {
+    s.pos = std::clamp(s.pos, 0.0f, max_pos);
+    s.velocity = 0.0f;
+  }
+  return pitch > 0.0f ? static_cast<size_t>(s.pos / pitch) : 0;
+}
+
+bool MouseHovers(ImVec2 a, ImVec2 b) {
+  const ImGuiIO& io = ImGui::GetIO();
+  return io.MouseSource != ImGuiMouseSource_TouchScreen && ImGui::IsMouseHoveringRect(a, b) &&
+         (io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f);
+}
+
+bool MouseHovers(ImVec2 a, ImVec2 b, ImVec2 list_a, ImVec2 list_b) {
+  return MouseHovers(a, b) && ImGui::IsMouseHoveringRect(list_a, list_b, false);
+}
+
+bool OverRow(ImVec2 a, ImVec2 b, ImVec2 list_a, ImVec2 list_b) {
+  return ImGui::IsMouseHoveringRect(a, b, false) && ImGui::IsMouseHoveringRect(list_a, list_b, false);
+}
+
 bool Tapped() {
   if (!ImGui::IsMouseReleased(0)) return false;
   const ListDrag& d = g_list_drag;
   if (d.list && d.scrolled) return false;
-  return !(d.scrolled && d.released_frame >= ImGui::GetFrameCount() - 1);
+  if (d.scrolled && d.released_frame >= ImGui::GetFrameCount() - 1) return false;
+  const RowsDrag& r = g_rows_drag;
+  if (r.list && r.scrolled) return false;
+  return !(r.scrolled && r.released_frame >= ImGui::GetFrameCount() - 1);
 }
 
 void FadeVertices(ImDrawList* dl, int first_vertex, float alpha) {

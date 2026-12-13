@@ -982,8 +982,8 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
     if (!pages) return;
     if (a.prev_page || a.next_page) {
       page_ = (page_ + pages + (a.next_page ? 1 : -1)) % pages;
-      row_ = scroll_ = 0;
-      followed_row_ = SIZE_MAX;  // follow the choice again
+      row_ = 0;
+      scroll_ = {};  // the new page from its top
     }
     const SettingsPage* page = Page();
     const size_t rows = page ? page->settings.size() : 0;
@@ -1187,8 +1187,8 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
             active ? kInk : kDim, title);
       if (!confirm_ && !ask_ && ImGui::IsMouseHoveringRect(t0, t1) && ImGui::IsMouseClicked(0)) {
         page_ = i;
-        row_ = scroll_ = 0;
-        followed_row_ = SIZE_MAX;  // follow the choice again
+        row_ = 0;
+        scroll_ = {};  // the new page from its top
       }
       x = t1.x + S(12);
     }
@@ -1198,17 +1198,23 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
     const SettingsPage* page = Page();
     if (!page) return;
     const float row_h = S(64), gap = S(8);
-    const size_t visible = std::max<size_t>(1, size_t((b.y - a.y + gap) / (row_h + gap)));
-    // A finger dragged over the rows scrolls them (Android's touch screen; the mouse too).
-    ScrollList(scroll_, followed_row_, wheel_, row_, visible, page->settings.size(),
-               !confirm_ && !ask_ && listen_cvar_.empty(), a, b, row_h + gap);
-    for (size_t i = scroll_; i < page->settings.size() && i < scroll_ + visible; ++i) {
+    const float pitch = row_h + gap;
+    // A finger drags the rows like a phone's list and a tap chooses one (Android's touch screen; the mouse too).
+    const size_t first = ScrollRows(scroll_, row_, page->settings.size(), pitch, a, b,
+                                    !confirm_ && !ask_ && listen_cvar_.empty());
+    dl->PushClipRect({a.x - S(4), a.y}, {b.x + S(4), b.y}, true);
+    struct ClipPop {
+      ImDrawList* dl;
+      ~ClipPop() { dl->PopClipRect(); }
+    } clip_pop{dl};
+    for (size_t i = first; i < page->settings.size(); ++i) {
       const Setting& s = page->settings[i];
-      const ImVec2 r0{a.x, a.y + (i - scroll_) * (row_h + gap)}, r1{b.x, r0.y + row_h};
+      const ImVec2 r0{a.x, a.y + float(i) * pitch - scroll_.pos}, r1{b.x, r0.y + row_h};
+      if (r0.y >= b.y) break;
       const bool active = i == row_;
-      if (!confirm_ && !ask_ && ImGui::IsMouseHoveringRect(r0, r1) &&
-          (ImGui::GetIO().MouseDelta.x != 0.0f || ImGui::GetIO().MouseDelta.y != 0.0f)) {
-        row_ = i;
+      if (!confirm_ && !ask_) {
+        if (MouseHovers(r0, r1, a, b)) row_ = i;
+        if (OverRow(r0, r1, a, b) && Tapped()) row_ = i;  // a tap on the row chooses it (its help shows)
       }
       const bool enabled = Enabled(s);
       const ImU32 greyed = Rgba(255, 255, 255, 90);
@@ -1236,7 +1242,7 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
         const char* go = Tr("Open", "\xC3\x96" "ffnen");
         const ImVec2 ts = TextSize(BoldFont(), S(21), go);
         Label(dl, BoldFont(), S(21), {r1.x - S(24) - ts.x, r0.y + S(19)}, kGold, go);
-        if (!confirm_ && !ask_ && ImGui::IsMouseHoveringRect(r0, r1) && Tapped()) {
+        if (!confirm_ && !ask_ && OverRow(r0, r1, a, b) && Tapped()) {
           RunAction(s);
           return;
         }
@@ -1296,7 +1302,7 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
                                {c.x - dir * w + dir * S(1), c.y + h}};
         dl->AddPolyline(pts, 3, arrow, 0, S(3));
       }
-      if (!confirm_ && !ask_ && listen_cvar_.empty() && ImGui::IsMouseHoveringRect(v0, v1) && Tapped()) {
+      if (!confirm_ && !ask_ && listen_cvar_.empty() && OverRow(v0, v1, a, b) && Tapped()) {
         row_ = i;
         if (s.key_bind) {
           listen_cvar_ = s.cvar;
@@ -1305,11 +1311,11 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
         }
       }
     }
-    const size_t total = page->settings.size();
-    if (total > visible) {
+    const float content = float(page->settings.size()) * pitch;
+    if (content > b.y - a.y) {
       const float track_h = b.y - a.y;
-      const float thumb_h = track_h * float(visible) / float(total);
-      const float thumb_y = a.y + track_h * float(scroll_) / float(total);
+      const float thumb_h = track_h * track_h / content;
+      const float thumb_y = a.y + track_h * scroll_.pos / content;
       dl->AddRectFilled({b.x + S(8), thumb_y}, {b.x + S(14), thumb_y + thumb_h},
                         Rgba(255, 255, 255, 90), S(3));
     }
@@ -1599,9 +1605,7 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
   Clock::time_point saved_at_{};
   size_t page_ = 0;
   size_t row_ = 0;
-  size_t scroll_ = 0;
-  size_t followed_row_ = SIZE_MAX;  // ScrollList's
-  float wheel_ = 0.0f;
+  ListScroll scroll_;  // the rows' (a finger drags them, ScrollRows)
   Clock::time_point open_time_ = Clock::now();
   std::unordered_map<uint64_t, PadReader> pads_;  // by device
   bool keyboard_view_ = false;  // the controls page shows the keyboard (last used) instead of a pad
