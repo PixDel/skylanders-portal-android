@@ -2211,7 +2211,7 @@ Setting TouchLayoutSetting() {
   layout.action = [] {
     rex::input::touch::StartLayoutEdit([path = g_state.config_path](const std::string& value) {
       StoreSetting(path, "touch_layout", value);
-    });
+    }, g_german);
   };
   return layout;
 }
