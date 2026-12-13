@@ -444,9 +444,20 @@ float Hint(ImDrawList* dl, ImVec2 pos, std::string_view glyph, ImU32 glyph_col,
       dl->AddRectFilled(pos, {pos.x + pad_w, pos.y + h}, Faded(glyph_col, 1.0f - t), S(8));
     }
     const std::string shown = round ? std::string(glyph) : PadGlyph(glyph);
-    ImVec2 gs = TextSize(BoldFont(), S(18), shown);
-    Label(dl, BoldFont(), S(18), {pos.x + (pad_w - gs.x) / 2, CapCentredY(pos.y + h / 2, S(18))},
-          Faded(kWhite, 1.0f - t), shown);
+    if (shown == "< / >") {
+      // The games' font has no '<' or '>' (they came out as '?'): two small triangles and the slash.
+      const ImU32 col = Faded(kWhite, 1.0f - t);
+      const float cy = pos.y + h / 2, a = S(6), sw = TextSize(BoldFont(), S(18), "/").x;
+      const float mid = pos.x + pad_w / 2;
+      const float lx = mid - sw / 2 - S(10), rx = mid + sw / 2 + S(9);
+      dl->AddTriangleFilled({lx - a, cy}, {lx + a * 0.4f, cy - a}, {lx + a * 0.4f, cy + a}, col);
+      dl->AddTriangleFilled({rx + a, cy}, {rx - a * 0.4f, cy - a}, {rx - a * 0.4f, cy + a}, col);
+      Label(dl, BoldFont(), S(18), {mid - sw / 2, CapCentredY(cy, S(18))}, col, "/");
+    } else {
+      ImVec2 gs = TextSize(BoldFont(), S(18), shown);
+      Label(dl, BoldFont(), S(18), {pos.x + (pad_w - gs.x) / 2, CapCentredY(pos.y + h / 2, S(18))},
+            Faded(kWhite, 1.0f - t), shown);
+    }
   }
   if (t > 0.0f) {
     // The key cap: dark with a light edge, as Core of Light draws it.
