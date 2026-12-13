@@ -344,8 +344,36 @@ ImU32 PlayerColor(uint32_t user) {
   }
 }
 
+namespace {
+
+// A game's title font may have capitals only (Swap Force's: "\xC3\x9C" "bersicht" came out as "\xC3\x9C" and eight
+// '?'). Such a font gets the text in capitals; `held` keeps the changed text alive. Latin-1 letters too.
+std::string_view InFont(ImFont* font, std::string_view text, std::string& held) {
+  if (font != g_font_title || !font || font->IsGlyphInFont(ImWchar('e'))) return text;
+  if (!font->IsGlyphInFont(ImWchar('E'))) return text;
+  held.assign(text);
+  for (size_t i = 0; i < held.size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(held[i]);
+    if (c >= 'a' && c <= 'z') {
+      held[i] = char(c - 32);
+    } else if (c == 0xC3 && i + 1 < held.size()) {
+      const unsigned char d = static_cast<unsigned char>(held[++i]);  // U+00E0..U+00FE but the division sign
+      if (d >= 0xA0 && d <= 0xBE && d != 0xB7) {
+        held[i] = char(d - 0x20);
+      } else if (d == 0x9F) {
+        held.replace(i - 1, 2, "SS");
+      }
+    }
+  }
+  return held;
+}
+
+}  // namespace
+
 void Label(ImDrawList* dl, ImFont* font, float size, ImVec2 pos, ImU32 col, std::string_view text,
            float wrap) {
+  std::string held;
+  text = InFont(font, text, held);
   dl->AddText(font, size, pos, col, text.data(), text.data() + text.size(), wrap);
 }
 
@@ -362,6 +390,8 @@ void OutlinedLabel(ImDrawList* dl, ImFont* font, float size, ImVec2 pos, ImU32 c
 }
 
 ImVec2 TextSize(ImFont* font, float size, std::string_view text, float wrap) {
+  std::string held;
+  text = InFont(font, text, held);
   return font->CalcTextSizeA(size, FLT_MAX, wrap, text.data(), text.data() + text.size());
 }
 
