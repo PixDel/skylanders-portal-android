@@ -1856,11 +1856,13 @@ Setting TouchLayoutSetting() {
   Setting layout;
   layout.en = "On-screen controls: arrange";
   layout.de = "Bildschirm-Steuerung: anordnen";
-  layout.help_en = "Drag each button (A, B, X and Y one by one too) and the stick where your thumbs want them. "
-                   "Done keeps them there, Default puts them all back, Android's Back leaves them as they were.";
-  layout.help_de = "Zieh jede Taste (auch A, B, X und Y einzeln) und den Stick dorthin, wo deine Daumen sie haben "
-                   "wollen. Fertig beh\xC3\xA4lt sie dort, Standard stellt alle zur\xC3\xBC" "ck, Androids Zur\xC3\xBC" "ck "
-                   "l\xC3\xA4sst sie, wie sie waren.";
+  layout.help_en = "Drag each button (A, B, X and Y one by one too) and both sticks where your thumbs want them. "
+                   "Buttons shows or hides each of them; the d-pad, L3 and R3 can be added there. Done keeps it "
+                   "all, Default puts everything back, Android's Back leaves it as it was.";
+  layout.help_de = "Zieh jede Taste (auch A, B, X und Y einzeln) und beide Sticks dorthin, wo deine Daumen sie haben "
+                   "wollen. Mit Tasten blendest du jede ein oder aus, auch Steuerkreuz, L3 und R3 gibt es dort. "
+                   "Fertig beh\xC3\xA4lt alles, Standard stellt alles zur\xC3\xBC" "ck, Androids Zur\xC3\xBC" "ck "
+                   "l\xC3\xA4sst es, wie es war.";
   layout.options = {{"", "Arrange", "Anordnen"}};
   layout.action = [] {
     rex::input::touch::StartLayoutEdit([path = g_state.config_path](const std::string& value) {
