@@ -88,6 +88,29 @@ void ScrollList(size_t& first, size_t& followed, float& wheel, size_t chosen, si
 void ScrollList(size_t& first, size_t& followed, float& wheel, size_t chosen, size_t visible,
                 size_t total, bool wheel_on, ImVec2 a, ImVec2 b, float pitch);
 
+// A list that a finger scrolls like a phone's: it follows the finger pixel by pixel, glides on after a flick and
+// doesn't change the choice while it moves (a tap chooses, Tapped). A new choice (the pad, the keys) is scrolled
+// into view; the mouse wheel moves it a row a notch. Belongs to the list; reset it ({}) to go back to the top.
+struct ListScroll {
+  float pos = 0.0f;            // pixels the list is scrolled down
+  float velocity = 0.0f;       // pixels per second it still glides
+  size_t followed = SIZE_MAX;  // the choice last scrolled into view
+};
+
+// This frame's scroll of a list of `total` rows `pitch` pixels apart (a row and its gap) in the area [a, b];
+// `chosen` is the chosen row, `on` whether the list takes input now. Returns the first row to draw: row i is at
+// a.y + i * pitch - s.pos (clip the drawing to the area). UI thread.
+size_t ScrollRows(ListScroll& s, size_t chosen, size_t total, float pitch, ImVec2 a, ImVec2 b, bool on);
+
+// The mouse moved over [a, b] (and a list's area [list_a, list_b], when given): what was under it becomes the
+// choice. Not for a finger: touches choose by a tap, so that scrolling doesn't. UI thread.
+bool MouseHovers(ImVec2 a, ImVec2 b);
+bool MouseHovers(ImVec2 a, ImVec2 b, ImVec2 list_a, ImVec2 list_b);
+
+// The mouse (or the finger) is over [a, b] inside the list's area [list_a, list_b]: rows cut by the area's edge
+// only count where they show.
+bool OverRow(ImVec2 a, ImVec2 b, ImVec2 list_a, ImVec2 list_b);
+
 // A tap: the mouse button let go (a finger lifted) without a drag that scrolled a list (above). For a list's rows,
 // which act on the tap and not on the press, so that a drag that starts on a row only scrolls. UI thread.
 bool Tapped();

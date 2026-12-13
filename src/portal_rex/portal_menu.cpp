@@ -3015,8 +3015,8 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
     const std::optional<size_t> index = library_.AddCompanionTab();
     if (!index) return;
     tab_ = *index;
-    element_ = selected_ = scroll_row_ = 0;
-    followed_row_ = SIZE_MAX;  // follow the choice again
+    element_ = selected_ = 0;
+    scroll_row_ = {};
     const Tab& tab = library_.tabs()[tab_];
     if (const std::string terrain = CompanionTerrain(); !terrain.empty()) {
       // The rows are sorted by the terrains' names, so the row is found by its cards' trait.
@@ -3050,8 +3050,8 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
   // Recent opens first, on its first Skylander (the item and sidekick cards before it are there
   // to take off, not to be picked by a quick A); with nothing in it, the lifted figure's character.
   void OpenFirstTab() {
-    tab_ = element_ = selected_ = scroll_row_ = 0;
-    followed_row_ = SIZE_MAX;  // follow the choice again
+    tab_ = element_ = selected_ = 0;
+    scroll_row_ = {};
     if (!library_.recent().empty()) selected_ = extras_.size();
     if (library_.recent().empty() && extras_.empty() && library_.tabs().size() > 1) {
       tab_ = 1;
@@ -3073,9 +3073,10 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
     }
   }
 
+  // The mouse moved onto [a, b]: it chooses what is there. A finger doesn't (it scrolls; a tap chooses).
   bool MouseSelects(ImVec2 a, ImVec2 b) const {
     const ImGuiIO& io = ImGui::GetIO();
-    return mouse_moved_ && ImGui::IsMouseHoveringRect(a, b) &&
+    return mouse_moved_ && io.MouseSource != ImGuiMouseSource_TouchScreen && ImGui::IsMouseHoveringRect(a, b) &&
            (io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f);
   }
 
@@ -3225,8 +3226,7 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
     tab_ = (tab_ + count + delta) % count;
     element_ = 0;
     selected_ = 0;
-    scroll_row_ = 0;
-    followed_row_ = SIZE_MAX;  // follow the choice again
+    scroll_row_ = {};
     if (CurrentTab().items && current_item_) {
       size_t tab = 0;
       if (library_.Locate(current_item_, tab, element_, selected_) && tab != tab_) {
@@ -3240,8 +3240,7 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
     if (tab.recent || tab.rows.empty()) return;
     element_ = (element_ + tab.rows.size() + delta) % tab.rows.size();
     selected_ = 0;
-    scroll_row_ = 0;
-    followed_row_ = SIZE_MAX;  // follow the choice again
+    scroll_row_ = {};
   }
 
   void HandleInput(const Actions& a) {
@@ -3363,8 +3362,7 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
       if (choices_.size() > 1) {
         choosing_companion_ = true;
         choice_ = 0;
-        choice_scroll_ = 0;
-        followed_choice_ = SIZE_MAX;  // follow the choice again
+        choice_scroll_ = {};
         state_ = State::kChoosing;
         return;
       }
@@ -3385,8 +3383,7 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
       return;
     }
     choice_ = 0;
-    choice_scroll_ = 0;
-    followed_choice_ = SIZE_MAX;  // follow the choice again
+    choice_scroll_ = {};
     state_ = State::kChoosing;
   }
 
@@ -3605,8 +3602,8 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
     library_.Build(user_);
     build_[0].columns.clear();
     build_[1].columns.clear();
-    tab_ = element_ = selected_ = scroll_row_ = 0;
-    followed_row_ = SIZE_MAX;  // follow the choice again
+    tab_ = element_ = selected_ = 0;
+    scroll_row_ = {};
     for (size_t t = 0; t < library_.tabs().size(); ++t) {
       if (library_.tabs()[t].title == title) tab_ = t;
     }
@@ -3952,8 +3949,7 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
         tab_ = t;
         element_ = 0;
         selected_ = 0;
-        scroll_row_ = 0;
-        followed_row_ = SIZE_MAX;  // follow the choice again
+        scroll_row_ = {};
       }
       tx = b.x + S(12);
     }
@@ -3980,25 +3976,26 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
     const float gap = S(16);
     const float card_w = S(172), card_h = S(236);
     columns_ = std::max<size_t>(1, size_t((grid1.x - area0.x + gap) / (card_w + gap)));
-    const size_t rows_visible =
-        std::max<size_t>(1, size_t((grid1.y - area0.y + gap) / (card_h + gap)));
+    const float pitch = card_h + gap;
     // Another card in the same row brings that row back into view too.
     if (selected_ != followed_card_) {
       followed_card_ = selected_;
-      followed_row_ = SIZE_MAX;
+      scroll_row_.followed = SIZE_MAX;
     }
-    ScrollList(scroll_row_, followed_row_, wheel_, selected_ / columns_, rows_visible,
-               (count + columns_ - 1) / columns_, state_ == State::kBrowsing);
+    // A finger drags the cards like a phone's list; a tap (not the press) takes one.
+    const ImVec2 list0{area0.x - S(8), area0.y}, list1{grid1.x + S(8), grid1.y};
+    const size_t first_row = ScrollRows(scroll_row_, selected_ / columns_, (count + columns_ - 1) / columns_,
+                                        pitch, list0, list1, state_ == State::kBrowsing);
 
     dl->PushClipRect({area0.x - S(8), area0.y - S(8)}, {grid1.x + S(8), grid1.y}, true);
-    for (size_t i = scroll_row_ * columns_; i < count && i < (scroll_row_ + rows_visible) * columns_;
-         ++i) {
-      const size_t row = i / columns_ - scroll_row_, col = i % columns_;
-      const ImVec2 a{area0.x + col * (card_w + gap), area0.y + row * (card_h + gap)};
+    for (size_t i = first_row * columns_; i < count; ++i) {
+      const size_t row = i / columns_, col = i % columns_;
+      const ImVec2 a{area0.x + col * (card_w + gap), area0.y + float(row) * pitch - scroll_row_.pos};
+      if (a.y >= grid1.y) break;
       const ImVec2 b{a.x + card_w, a.y + card_h};
       if (state_ == State::kBrowsing) {
-        if (MouseSelects(a, b)) selected_ = i;
-        if (ImGui::IsMouseHoveringRect(a, b) && ImGui::IsMouseClicked(0)) {
+        if (MouseSelects(a, b) && ImGui::IsMouseHoveringRect(list0, list1, false)) selected_ = i;
+        if (OverRow(a, b, list0, list1) && Tapped()) {
           selected_ = i;
           Activate();
         }
@@ -4014,11 +4011,11 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
     }
     dl->PopClipRect();
 
-    const size_t total_rows = (count + columns_ - 1) / columns_;
-    if (total_rows > rows_visible) {
+    const float content = float((count + columns_ - 1) / columns_) * pitch;
+    if (content > grid1.y - area0.y) {
       const float track_h = grid1.y - area0.y;
-      const float thumb_h = track_h * float(rows_visible) / float(total_rows);
-      const float thumb_y = area0.y + track_h * float(scroll_row_) / float(total_rows);
+      const float thumb_h = track_h * track_h / content;
+      const float thumb_y = area0.y + track_h * scroll_row_.pos / content;
       dl->AddRectFilled({grid1.x + S(12), thumb_y}, {grid1.x + S(18), thumb_y + thumb_h},
                         Rgba(255, 255, 255, 90), S(3));
     }
@@ -4075,8 +4072,7 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
           state_ == State::kBrowsing) {
         element_ = e;
         selected_ = 0;
-        scroll_row_ = 0;
-        followed_row_ = SIZE_MAX;  // follow the choice again
+        scroll_row_ = {};
       }
       x = b.x + S(10);
     }
@@ -4497,16 +4493,24 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
     ImVec2 a, b;
     DrawOverlayPanel(dl, area0, area1, {S(640), S(90) + visible * (row_h + S(8))}, a, b);
     Label(dl, BoldFont(), S(28), {a.x + S(28), a.y + S(22)}, kGold, T(Text::kChooseVersion));
-    ScrollList(choice_scroll_, followed_choice_, wheel_, choice_, visible, choices_.size(),
-               state_ == State::kChoosing);
-    for (size_t i = choice_scroll_; i < choices_.size() && i < choice_scroll_ + visible; ++i) {
+    const float pitch = row_h + S(8);
+    const ImVec2 list0{a.x, a.y + S(78)}, list1{b.x, a.y + S(78) + float(visible) * pitch};
+    const size_t first = ScrollRows(choice_scroll_, choice_, choices_.size(), pitch, list0, list1,
+                                    state_ == State::kChoosing);
+    dl->PushClipRect(list0, list1, true);
+    struct ClipPop {
+      ImDrawList* dl;
+      ~ClipPop() { dl->PopClipRect(); }
+    } clip_pop{dl};
+    for (size_t i = first; i < choices_.size(); ++i) {
       const Choice& choice = choices_[i];
-      const ImVec2 r0{a.x + S(24), a.y + S(78) + (i - choice_scroll_) * (row_h + S(8))};
+      const ImVec2 r0{a.x + S(24), list0.y + float(i) * pitch - choice_scroll_.pos};
+      if (r0.y >= list1.y) break;
       const ImVec2 r1{b.x - S(24), r0.y + row_h};
       const bool active = i == choice_;
       if (state_ == State::kChoosing) {
-        if (MouseSelects(r0, r1)) choice_ = i;
-        if (ImGui::IsMouseHoveringRect(r0, r1) && ImGui::IsMouseClicked(0)) {
+        if (MouseSelects(r0, r1) && ImGui::IsMouseHoveringRect(list0, list1, false)) choice_ = i;
+        if (OverRow(r0, r1, list0, list1) && Tapped()) {
           ConfirmChoice(choice);
           return;
         }
@@ -4898,8 +4902,8 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
     backups_file_ = owned->path;
     backups_sky_ = owned->sky;
     LoadBackups();
-    backup_ = backup_scroll_ = 0;
-    followed_backup_ = SIZE_MAX;  // follow the choice again
+    backup_ = 0;
+    backup_scroll_ = {};
     backup_ask_ = false;
     backups_open_ = true;
   }
@@ -5028,14 +5032,23 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
       Label(dl, BoldFont(), S(20), {a.x + S(28), a.y + S(84)}, kDim, T(Text::kNoBackups), tw);
       return;
     }
-    ScrollList(backup_scroll_, followed_backup_, wheel_, backup_, visible, backups_.size(), !backup_ask_);
-    for (size_t i = backup_scroll_; i < backups_.size() && i < backup_scroll_ + visible; ++i) {
-      const ImVec2 r0{a.x + S(24), a.y + S(78) + (i - backup_scroll_) * (row_h + S(8))};
+    const float pitch = row_h + S(8);
+    const ImVec2 list0{a.x, a.y + S(78)}, list1{b.x, a.y + S(78) + float(visible) * pitch};
+    const size_t first = ScrollRows(backup_scroll_, backup_, backups_.size(), pitch, list0, list1, !backup_ask_);
+    {
+    dl->PushClipRect(list0, list1, true);
+    struct ClipPop {
+      ImDrawList* dl;
+      ~ClipPop() { dl->PopClipRect(); }
+    } clip_pop{dl};
+    for (size_t i = first; i < backups_.size(); ++i) {
+      const ImVec2 r0{a.x + S(24), list0.y + float(i) * pitch - backup_scroll_.pos};
+      if (r0.y >= list1.y) break;
       const ImVec2 r1{b.x - S(24), r0.y + row_h};
       const bool active = i == backup_;
       if (!backup_ask_) {
-        if (MouseSelects(r0, r1)) backup_ = i;
-        if (ImGui::IsMouseHoveringRect(r0, r1) && ImGui::IsMouseClicked(0)) {
+        if (MouseSelects(r0, r1) && ImGui::IsMouseHoveringRect(list0, list1, false)) backup_ = i;
+        if (OverRow(r0, r1, list0, list1) && Tapped()) {
           backup_ = i;
           AskRestore();
           return;
@@ -5045,6 +5058,7 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
       if (active) dl->AddRect(r0, r1, kGold, S(14), 0, S(3));
       DrawBackupLine(dl, r0, r1, backups_[i]);
     }
+    }  // the clip ends before the question
     if (backup_ask_) DrawRestoreAsk(dl, area0, area1);
   }
 
@@ -5133,8 +5147,7 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
   const SkylanderInfo* backups_sky_ = nullptr;
   std::vector<BackupEntry> backups_;
   size_t backup_ = 0;
-  size_t backup_scroll_ = 0;
-  size_t followed_backup_ = SIZE_MAX;  // ScrollList's, for the backups
+  ListScroll backup_scroll_;  // the backups' (ScrollRows)
   bool backup_ask_ = false;
   int backup_ask_choice_ = 1;  // 0 yes, 1 no
   bool sidekick_change_ = false;
@@ -5142,15 +5155,12 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
   size_t tab_ = 0;
   size_t element_ = 0;  // row of the current tab
   size_t selected_ = 0;
-  size_t scroll_row_ = 0;
-  size_t followed_row_ = SIZE_MAX;  // ScrollList's, for the cards
+  ListScroll scroll_row_;  // the cards' rows (ScrollRows)
   size_t followed_card_ = SIZE_MAX;
   size_t columns_ = 1;
   std::vector<Choice> choices_;
   size_t choice_ = 0;
-  size_t choice_scroll_ = 0;
-  size_t followed_choice_ = SIZE_MAX;  // ScrollList's, for the variants
-  float wheel_ = 0.0f;                 // ScrollList's: the open list's part of a notch
+  ListScroll choice_scroll_;  // the versions' (ScrollRows)
   BuildHalf build_[2];  // the top grid, the bottom grid
   int build_focus_ = 0;
   std::optional<RecentEntry> build_keep_;  // the recent entry the builder changes
