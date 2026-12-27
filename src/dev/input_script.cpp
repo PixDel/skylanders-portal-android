@@ -3,6 +3,7 @@
 #ifdef __ANDROID__
 #include <dlfcn.h>
 #endif
+#include <array>
 #include <algorithm>
 #include <cmath>
 #include <chrono>
@@ -20,6 +21,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "dev/script_numbers.h"
 #include "portal_rex/utf8_path.h"
 #include <thread>
 #include <vector>
@@ -65,6 +67,19 @@ using rex::X_STATUS;
 
 constexpr auto kScriptDevice = static_cast<rex::input::DeviceId>(0x53435200);  // "SCR"
 
+// unplug / plug: each scripted controller's state, the lowest bit "pulled out", above it how often it came back. Every time
+// it is a new device, as with a real one.
+std::array<std::atomic<uint32_t>, 4> g_plugs{};
+rex::input::DeviceId ScriptPad(uint32_t pad) {
+  return static_cast<rex::input::DeviceId>(uint64_t(kScriptDevice) + pad + 16 * (g_plugs[pad & 3].load() >> 1));
+}
+
+// INPUT_SCRIPT_REAL_PADS=1 (input_script.h).
+bool RealPads() {
+  static const char* const env = std::getenv("INPUT_SCRIPT_REAL_PADS");
+  return env && *env == '1';
+}
+
 struct Event {
   enum class Kind {
     kPress,
@@ -75,6 +90,7 @@ struct Event {
     kPoke,
     kRenderDoc,
     kPlayer,
+    kPlug,
     kKey,
     kPlace,
     kRemove,
@@ -98,6 +114,8 @@ struct Event {
   bool left_trigger = false;
   bool right_trigger = false;
   double x = 0.0, y = 0.0;
+  bool right_stick = false;  // stick: rstick, x and y are the right stick's
+  uint8_t pad = 0;  // tap/hold/pad/stick/rstick: the scripted controller (as <n>, 0-based)
   std::string text;
   uint32_t frames = 0;  // renderdoc: guest frames to capture; player: the player (1-4); place: slot;
                         // pollwatch: the changes to log
@@ -261,7 +279,8 @@ bool ParseButton(const std::string& name, Event& e) {
 
 // Returns false (and logs the line) on a syntax error, so a typo doesn't silently shift the
 // whole rest of the timeline.
-bool ParseScript(std::istream& in, std::vector<Event>& events) {
+// as_pad: where `as <n>` stands before and after (live batches keep it from one batch to the next).
+bool ParseScript(std::istream& in, std::vector<Event>& events, uint8_t* as_pad = nullptr) {
   std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   for (char& c : text) {
     if (c == ';') c = '\n';
@@ -269,34 +288,58 @@ bool ParseScript(std::istream& in, std::vector<Event>& events) {
   std::istringstream lines(text);
   std::string line;
   double t = 0.0;
+  uint8_t pad = as_pad ? *as_pad : 0;  // as <n>: the scripted controller the next presses go to
   while (std::getline(lines, line)) {
     if (auto hash = line.find('#'); hash != std::string::npos) line.erase(hash);
     std::istringstream words(line);
     std::string cmd;
     if (!(words >> cmd)) continue;
+    // also <tap|hold|stick|rstick|pad ...>: the next line starts together with this one.
+    const bool also = cmd == "also";
+    if (also && (!(words >> cmd) ||
+                 (cmd != "tap" && cmd != "hold" && cmd != "stick" && cmd != "rstick" && cmd != "pad"))) {
+      REXLOG_ERROR("Input script: cannot parse '{}'", line);
+      return false;
+    }
     Event e{};
     e.start = t;
+    e.pad = pad;
     bool ok = true;
+    // Nothing may follow the numbers of a wait, hold, stick or pad: `wait 1,5` (a German decimal comma, as PowerShell
+    // writes doubles on this PC) used to read 1 and drop the rest without a word. (A `#` comment is gone already.)
+    const auto rest_empty = [&words] { return (words >> std::ws).eof(); };
     // A number that doesn't parse (std::stoul/stoi on "zz" or on more than eight hex digits) is a
     // syntax error like any other, not an exception that ends the game before the script starts.
     try {
     if (cmd == "wait") {
+      // (A wait that didn't parse used to `continue` past the error below, so it was left out without a word.)
       double seconds = 0.0;
-      ok = bool(words >> seconds);
-      t += seconds;
-      continue;
+      ok = bool(words >> seconds) && ScriptWait(t, seconds) && rest_empty();
+      if (ok) {
+        t = ScriptAfterWait(t, seconds);
+        continue;
+      }
+    } else if (cmd == "as") {
+      int n = 0;
+      // Nothing after the number: `as 2.5` or `as 3 tap A` is a mistake, not `as 2` / `as 3`.
+      ok = bool(words >> n) && n >= 1 && n <= 4 && (words >> std::ws).eof();
+      if (ok) {
+        pad = uint8_t(n - 1);
+        continue;
+      }
     } else if (cmd == "tap" || cmd == "hold") {
       std::string button;
       double ms = 120.0;
       ok = bool(words >> button) && ParseButton(button, e);
-      if (cmd == "hold") ok = ok && bool(words >> ms);
+      if (cmd == "hold") ok = ok && bool(words >> ms) && ScriptLength(ms) && rest_empty();
       e.kind = Event::Kind::kPress;
       e.duration = ms / 1000.0;
     } else if (cmd == "pad") {
       // A recorded state (--input_record): buttons and the left stick held together.
       std::string buttons;
       double ms = 0.0;
-      ok = bool(words >> buttons >> e.x >> e.y >> ms) && (buttons == "-" || ParseButton(buttons, e));
+      ok = bool(words >> buttons >> e.x >> e.y >> ms) && ScriptAxis(e.x) && ScriptAxis(e.y) && ScriptLength(ms) &&
+           rest_empty() && (buttons == "-" || ParseButton(buttons, e));
       e.duration = ms / 1000.0;
       if (ok) {
         Event stick = e;
@@ -304,10 +347,11 @@ bool ParseScript(std::istream& in, std::vector<Event>& events) {
         events.push_back(stick);
       }
       e.kind = Event::Kind::kPress;
-    } else if (cmd == "stick") {
+    } else if (cmd == "stick" || cmd == "rstick") {
       double ms = 0.0;
-      ok = bool(words >> e.x >> e.y >> ms);
+      ok = bool(words >> e.x >> e.y >> ms) && ScriptAxis(e.x) && ScriptAxis(e.y) && ScriptLength(ms) && rest_empty();
       e.kind = Event::Kind::kStick;
+      e.right_stick = cmd == "rstick";
       e.duration = ms / 1000.0;
     } else if (cmd == "log") {
       std::getline(words >> std::ws, e.text);
@@ -333,8 +377,12 @@ bool ParseScript(std::istream& in, std::vector<Event>& events) {
       e.kind = Event::Kind::kRenderDoc;
       e.frames = 1;
       if (words >> e.frames) ok = e.frames > 0;
+    } else if (cmd == "plug" || cmd == "unplug") {
+      ok = (words >> std::ws).eof();
+      e.kind = Event::Kind::kPlug;
+      e.text = cmd;
     } else if (cmd == "player") {
-      ok = bool(words >> e.frames) && e.frames >= 1 && e.frames <= 4;
+      ok = bool(words >> e.frames) && e.frames <= 4;
       e.kind = Event::Kind::kPlayer;
     } else if (cmd == "watch" || cmd == "watchread") {
       e.text = cmd;
@@ -426,8 +474,9 @@ bool ParseScript(std::istream& in, std::vector<Event>& events) {
       return false;
     }
     events.push_back(e);
-    t += e.duration;
+    if (!also) t += e.duration;
   }
+  if (as_pad) *as_pad = pad;  // only for a batch that parsed: a dropped one leaves `as` where it was
   return true;
 }
 
@@ -652,9 +701,36 @@ void RunEvent(const Event& e, const std::function<uint64_t()>& guest_frame_count
                 read_only ? " (read-only page)" : "");
   } else if (e.kind == Event::Kind::kRenderDoc) {
     CaptureGuestFrames(e.frames, guest_frame_count);
+  } else if (e.kind == Event::Kind::kPlug) {
+    std::atomic<uint32_t>& plug = g_plugs[e.pad & 3];
+    const bool out = plug.load() & 1;
+    if (e.text == "unplug" && !out) {
+      plug.store(plug.load() | 1);
+      REXLOG_INFO("Input script: controller {} pulled out", e.pad + 1);
+    } else if (e.text == "plug" && out && plug.load() < 30) {
+      // The same player as before: a real one gets the free number again. One that counts as real finds its player by
+      // itself, as the library does it for every controller that comes back.
+      const uint32_t user = skylanders::menu_input::UserOf(ScriptPad(e.pad)), next = plug.load() + 1;
+      if (!RealPads()) {
+        skylanders::menu_input::SetDevicePlayer(static_cast<rex::input::DeviceId>(uint64_t(kScriptDevice) + e.pad + 16 * (next >> 1)), user);
+      }
+      plug.store(next);
+      REXLOG_INFO("Input script: controller {} plugged in again", e.pad + 1);
+    }
   } else if (e.kind == Event::Kind::kPlayer) {
-    skylanders::menu_input::SetDevicePlayer(kScriptDevice, e.frames - 1);
-    REXLOG_INFO("Input script: now playing as player {}", e.frames);
+    // The controller `as` points at (controller 1 without one), not always controller 1.
+    if (e.frames == 0) {
+      // As the players page puts it there (player_menu.cpp Move): guest user 2 with two or three players.
+      skylanders::menu_input::SetDevicePlayer(ScriptPad(e.pad), 2u, true);
+      REXLOG_INFO("Input script: controller {} is not playing now", e.pad + 1);
+      return;
+    }
+    skylanders::menu_input::SetDevicePlayer(ScriptPad(e.pad), e.frames - 1);
+    if (e.pad == 0) {
+      REXLOG_INFO("Input script: now playing as player {}", e.frames);
+    } else {
+      REXLOG_INFO("Input script: controller {} now plays as player {}", e.pad + 1, e.frames);
+    }
   } else if (e.kind == Event::Kind::kWatch) {
     uint32_t address;
     if (!ResolveAddress(memory, e, address)) return;
@@ -810,6 +886,9 @@ void RunEvent(const Event& e, const std::function<uint64_t()>& guest_frame_count
 struct LivePresses {
   std::mutex mutex;
   std::vector<std::pair<Event, Clock::time_point>> events;  // the press, when its line was read
+  // The scripted controllers that exist (bit n: controller n + 1), set before the live thread starts: the game only
+  // sees controllers the script itself uses, so a live `as <n>` can only reach one of those.
+  uint32_t used = 1;
 };
 
 // Live commands (the owner, 2026-11-16: teleporting while he plays, without a restart): lines appended to
@@ -825,6 +904,7 @@ void WatchLive(std::shared_ptr<LivePresses> presses, std::function<uint64_t()> g
   std::error_code ec;
   uintmax_t offset = std::filesystem::exists(path, ec) ? std::filesystem::file_size(path, ec) : 0;
   std::string pending;
+  uint8_t as_pad = 0;  // `as <n>` holds across batches, as it does down a script
   REXLOG_INFO("Input script: live commands from '{}'", g_live_path);
   for (;;) {
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -849,11 +929,16 @@ void WatchLive(std::shared_ptr<LivePresses> presses, std::function<uint64_t()> g
     pending.erase(0, end + 1);
     std::istringstream in(text);
     std::vector<Event> events;
-    if (!ParseScript(in, events)) continue;  // ParseScript logged the line it couldn't read
+    if (!ParseScript(in, events, &as_pad)) continue;  // ParseScript logged the line it couldn't read
     const auto begin = Clock::now();
     REXLOG_INFO("Input script: live, {} event(s)", events.size());
     for (const Event& e : events) {
       if (e.kind == Event::Kind::kPress || e.kind == Event::Kind::kStick) {
+        if (!(presses->used >> e.pad & 1)) {
+          REXLOG_WARN("Input script: live press for controller {} left out: the script itself has to use `as {}` "
+                      "(with a press) so the game sees that controller", e.pad + 1, e.pad + 1);
+          continue;
+        }
         std::lock_guard lock(presses->mutex);
         presses->events.emplace_back(e, begin);
         continue;
@@ -875,9 +960,23 @@ class ScriptInputDriver final : public rex::input::InputDriver {
         guest_frame_count_(std::move(guest_frame_count)),
         memory_(memory),
         run_in_ui_(std::move(run_in_ui)),
-        start_(Clock::now()) {}
+        start_(Clock::now()) {
+    // Only the controllers that press or move a stick exist: an `as 3` before a log line, or before nothing,
+    // makes no idle controller for a player.
+    for (const Event& e : events_) {
+      if (e.kind != Event::Kind::kPress && e.kind != Event::Kind::kStick) continue;
+      used_ |= 1u << e.pad;
+      pads_ = std::max<uint32_t>(pads_, uint32_t(e.pad) + 1);
+    }
+    live_->used = used_;
+  }
 
   X_STATUS Setup() override {
+    // Scripted controllers 2-4 (as <n>) play as players 2-4 from the start; controller 1 keeps the player the menu and
+    // `player` give it.
+    for (uint32_t i = 1; i < pads_; ++i) {
+      if ((used_ >> i & 1) && !RealPads()) skylanders::menu_input::SetDevicePlayer(DeviceOf(i), i);
+    }
     // Logs, captures and quit fire at their time even while the game polls no input. The thread
     // works on copies and is detached, so it never outlives what it uses.
     std::thread([events = events_, start = start_, guest_frame_count = guest_frame_count_,
@@ -897,30 +996,62 @@ class ScriptInputDriver final : public rex::input::InputDriver {
   }
 
   void EnumerateDevices(std::vector<rex::input::DeviceInfo>& out) override {
-    rex::input::DeviceInfo info;
-    info.id = kScriptDevice;
-    // It plays like an Xbox 360 pad (A/B/X/Y), so the menus draw that pad for it.
-    info.name = "Input script (Xbox 360 pad)";
-    info.synthetic = true;
-    out.push_back(info);
+    for (uint32_t i = 0; i < pads_; ++i) {
+      if (!(used_ >> i & 1) || g_plugs[i & 3].load() & 1) continue;
+      rex::input::DeviceInfo info;
+      info.id = DeviceOf(i);
+      // It plays like an Xbox 360 pad (A/B/X/Y), so the menus draw that pad for it. INPUT_SCRIPT_PAD_NAMES
+      // ("2=PS4 Controller,3=Pro Controller") names one like another controller, for tests of what follows the
+      // controller's kind (button prompts, the menus' button pictures).
+      const std::string kind = PadNameOverride(i + 1);
+      info.name = (i == 0 ? std::string("Input script") : "Input script " + std::to_string(i + 1)) + " (" +
+                  (kind.empty() ? std::string("Xbox 360 pad") : kind) + ")";
+      info.synthetic = !RealPads();
+      out.push_back(info);
+    }
+  }
+
+  // INPUT_SCRIPT_PAD_NAMES' name for scripted controller `pad` (1-4), or empty.
+  static std::string PadNameOverride(uint32_t pad) {
+    const char* env = std::getenv("INPUT_SCRIPT_PAD_NAMES");
+    if (!env) return {};
+    const std::string all(env), key = std::to_string(pad) + "=";
+    size_t at = 0;
+    while (at < all.size()) {
+      while (at < all.size() && all[at] == ' ') ++at;  // "2=PS4 Controller, 3=Pro Controller"
+      size_t end = all.find(',', at);
+      if (end == std::string::npos) end = all.size();
+      if (all.compare(at, key.size(), key) == 0) return all.substr(at + key.size(), end - at - key.size());
+      at = end + 1;
+    }
+    return {};
+  }
+
+  static rex::input::DeviceId DeviceOf(uint32_t pad) {
+    return ScriptPad(pad);
+  }
+  // The scripted controller of a device id, or -1 for none of ours.
+  int PadOf(rex::input::DeviceId id) const {
+    const uint64_t i = (uint64_t(id) - uint64_t(kScriptDevice)) & 15;
+    return i < pads_ && (used_ >> i & 1) && !(g_plugs[i & 3].load() & 1) && id == ScriptPad(uint32_t(i)) ? int(i) : -1;
   }
 
   // What the script presses right now.
-  void Current(uint16_t& buttons, bool& lt, bool& rt, double& x, double& y) const {
+  void Current(int pad, uint16_t& buttons, bool& lt, bool& rt, double& x, double& y, double& rx, double& ry) const {
     const double now =
         std::chrono::duration<double>(Clock::now() - start_).count() - g_timeline_shift.load();
     buttons = 0;
     lt = rt = false;
-    x = y = 0.0;
+    x = y = rx = ry = 0.0;
     for (const Event& e : events_) {
-      if (now < e.start || now >= e.start + e.duration) continue;
+      if (e.pad != pad || now < e.start || now >= e.start + e.duration) continue;
       if (e.kind == Event::Kind::kPress) {
         buttons |= e.buttons;
         lt |= e.left_trigger;
         rt |= e.right_trigger;
       } else if (e.kind == Event::Kind::kStick) {
-        x = e.x;
-        y = e.y;
+        (e.right_stick ? rx : x) = e.x;
+        (e.right_stick ? ry : y) = e.y;
       }
     }
     std::lock_guard lock(live_->mutex);
@@ -933,14 +1064,14 @@ class ScriptInputDriver final : public rex::input::InputDriver {
         it = live.erase(it);
         continue;
       }
-      if (since >= e.start) {
+      if (since >= e.start && e.pad == pad) {
         if (e.kind == Event::Kind::kPress) {
           buttons |= e.buttons;
           lt |= e.left_trigger;
           rt |= e.right_trigger;
         } else {
-          x = e.x;
-          y = e.y;
+          (e.right_stick ? rx : x) = e.x;
+          (e.right_stick ? ry : y) = e.y;
         }
       }
       ++it;
@@ -948,25 +1079,31 @@ class ScriptInputDriver final : public rex::input::InputDriver {
   }
 
   X_RESULT GetDeviceState(rex::input::DeviceId id, rex::input::X_INPUT_STATE* out_state) override {
-    if (id != kScriptDevice) return X_ERROR_DEVICE_NOT_CONNECTED;
+    const int pad = PadOf(id);
+    if (pad < 0) return X_ERROR_DEVICE_NOT_CONNECTED;
     if (!out_state) return X_ERROR_SUCCESS;
     uint16_t buttons;
     bool lt, rt;
-    double x, y;
-    Current(buttons, lt, rt, x, y);
+    double x, y, rx, ry;
+    Current(pad, buttons, lt, rt, x, y, rx, ry);
     std::memset(out_state, 0, sizeof(*out_state));
-    out_state->packet_number = ++packet_number_;
+    out_state->packet_number = ++packet_number_[pad];
     out_state->gamepad.buttons = buttons;
     out_state->gamepad.left_trigger = lt ? 0xFF : 0;
     out_state->gamepad.right_trigger = rt ? 0xFF : 0;
-    out_state->gamepad.thumb_lx = static_cast<int16_t>(x * 32767.0);
-    out_state->gamepad.thumb_ly = static_cast<int16_t>(y * 32767.0);
+    // The parser refuses axes past 1 now (ScriptAxis); clamped here all the same, as a value past 1 would wrap in the
+    // int16 cast and point the other way.
+    const auto thumb = [](double v) { return static_cast<int16_t>(std::clamp(v, -1.0, 1.0) * 32767.0); };
+    out_state->gamepad.thumb_lx = thumb(x);
+    out_state->gamepad.thumb_ly = thumb(y);
+    out_state->gamepad.thumb_rx = thumb(rx);
+    out_state->gamepad.thumb_ry = thumb(ry);
     return X_ERROR_SUCCESS;
   }
 
   X_RESULT GetDeviceCapabilities(rex::input::DeviceId id, uint32_t,
                                  rex::input::X_INPUT_CAPABILITIES* out_caps) override {
-    if (id != kScriptDevice) return X_ERROR_DEVICE_NOT_CONNECTED;
+    if (PadOf(id) < 0) return X_ERROR_DEVICE_NOT_CONNECTED;
     if (out_caps) {
       std::memset(out_caps, 0, sizeof(*out_caps));
       out_caps->type = 0x01;
@@ -976,12 +1113,14 @@ class ScriptInputDriver final : public rex::input::InputDriver {
       out_caps->gamepad.right_trigger = 0xFF;
       out_caps->gamepad.thumb_lx = static_cast<int16_t>(0x7FFF);
       out_caps->gamepad.thumb_ly = static_cast<int16_t>(0x7FFF);
+      out_caps->gamepad.thumb_rx = static_cast<int16_t>(0x7FFF);
+      out_caps->gamepad.thumb_ry = static_cast<int16_t>(0x7FFF);
     }
     return X_ERROR_SUCCESS;
   }
 
   X_RESULT SetDeviceVibration(rex::input::DeviceId id, rex::input::X_INPUT_VIBRATION*) override {
-    return id == kScriptDevice ? X_ERROR_SUCCESS : X_ERROR_DEVICE_NOT_CONNECTED;
+    return PadOf(id) >= 0 ? X_ERROR_SUCCESS : X_ERROR_DEVICE_NOT_CONNECTED;
   }
 
   // Key events for the presses, like the SDL driver makes them from a controller's state: one
@@ -989,7 +1128,8 @@ class ScriptInputDriver final : public rex::input::InputDriver {
   // (Imaginators' licence agreement) see the script's taps too. No key repeat.
   X_RESULT GetDeviceKeystroke(rex::input::DeviceId id, uint32_t,
                               rex::input::X_INPUT_KEYSTROKE* out_keystroke) override {
-    if (id != kScriptDevice) return X_ERROR_DEVICE_NOT_CONNECTED;
+    const int pad = PadOf(id);
+    if (pad < 0) return X_ERROR_DEVICE_NOT_CONNECTED;
     if (!out_keystroke) return X_ERROR_BAD_ARGUMENTS;
     struct Key {
       uint32_t bit;  // in the field below: the 16 buttons, then 16 = LT, 17 = RT
@@ -1008,14 +1148,17 @@ class ScriptInputDriver final : public rex::input::InputDriver {
     };
     uint16_t buttons;
     bool lt, rt;
-    double x, y;
-    Current(buttons, lt, rt, x, y);
+    double x, y, rx, ry;
+    Current(pad, buttons, lt, rt, x, y, rx, ry);
     const uint32_t now = buttons | (lt ? 1u << 16 : 0) | (rt ? 1u << 17 : 0);
-    const uint32_t changed = now ^ keys_down_;
+    // Guest threads may poll the same controller at once: one edge per call, none twice.
+    std::lock_guard keys_lock(keys_mutex_);
+    uint32_t& keys_down = keys_down_[pad];
+    const uint32_t changed = now ^ keys_down;
     for (const Key& k : kKeys) {
       const uint32_t mask = 1u << k.bit;
       if (!(changed & mask)) continue;
-      keys_down_ ^= mask;
+      keys_down ^= mask;
       std::memset(out_keystroke, 0, sizeof(*out_keystroke));
       out_keystroke->virtual_key = uint16_t(k.vk);
       out_keystroke->flags = (now & mask) ? rex::input::X_INPUT_KEYSTROKE_KEYDOWN
@@ -1026,13 +1169,16 @@ class ScriptInputDriver final : public rex::input::InputDriver {
   }
 
  private:
-  uint32_t keys_down_ = 0;  // GetDeviceKeystroke's last reported state
+  uint32_t pads_ = 1;  // scripted controllers: the highest `as <n>` the script presses with (1 without any)
+  uint32_t used_ = 1;  // which of them press or move a stick (bit n: controller n + 1); only those exist
+  std::mutex keys_mutex_;  // keys_down_ across polling threads
+  std::array<uint32_t, 4> keys_down_{};  // GetDeviceKeystroke's last reported state, per controller
   std::vector<Event> events_;
   std::function<uint64_t()> guest_frame_count_;
   rex::memory::Memory* memory_;
   std::function<void(std::function<void()>)> run_in_ui_;
   Clock::time_point start_;
-  uint32_t packet_number_ = 0;
+  std::array<std::atomic<uint32_t>, 4> packet_number_{};
   std::shared_ptr<LivePresses> live_ = std::make_shared<LivePresses>();
 };
 

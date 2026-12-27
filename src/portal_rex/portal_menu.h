@@ -22,6 +22,8 @@
 //
 // Needs the input system from CreatePortalMenuInputSystem and the emulated (software) portal.
 
+#include <array>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -46,9 +48,13 @@ REXCVAR_DECLARE(std::string, portal_menu_games);
 REXCVAR_DECLARE(bool, portal_menu_auto_open);
 REXCVAR_DECLARE(std::string, portal_menu_hidden_games);
 REXCVAR_DECLARE(bool, portal_menu_owned_only);
+REXCVAR_DECLARE(bool, portal_figure_wishes);
 REXCVAR_DECLARE(int32_t, portal_menu_open_delay_ms);
 
 namespace skylanders {
+
+// Asking for real figures (portal/figure_wish.h, portal_figure_wishes): off everywhere until it is tested in the games.
+inline constexpr bool kFigureWishesOffered = false;
 
 // Adds the fonts the menu draws with (Segoe UI Black/Bold where available). Call from
 // ReXApp::OnConfigureFonts; without it the menu falls back to the default font.
@@ -65,17 +71,31 @@ void RegisterPortalMenu(rex::ui::ImGuiDrawer* drawer, rex::ui::WindowedAppContex
 // "put a Skylander on" pause) and B puts it back. Set once, before the game runs.
 void KeepSkylanderOnWhileMenuOpen(bool keep);
 
-// With the Skylander kept on, the game plays on behind the menu. This makes the menu tap Start for the player
-// when they open it by button (not when the game opened it, asks for a trap or a vehicle, or for a quick swap),
-// so the game's own pause menu stands behind it, and tap B (that menu's back) when it leaves its UI: B, or a
-// pick, before the swap. Giants (2026-11-18). Set once, before the game runs.
+// With the Skylander kept on, the game plays on behind the menu. This makes it stop while a player has the menu open
+// by button (not when the game opened it, asks for a trap or a vehicle, or for a quick swap), until the menu leaves its
+// UI: B, or a pick, before the swap. It stops as a still picture (portal_menu_still_picture, the owner 2026-12-23), or
+// with that setting off in its own pause menu: the menu taps Start and then B (Giants, 2026-11-18). Set once, before
+// the game runs.
 void PauseGameWhileMenuOpen(bool pause);
 
 // The settings file the menu writes its options to (ReXApp's config path). Without it the options
 // last for this session only.
 void SetPortalMenuConfigPath(std::filesystem::path config_path);
 
+// For a game in which the Skylanders from the earlier games are weaker (Imaginators: 0.65 times the damage dealt, 1.5 times
+// the damage taken) and that has a switch against it: the first time a player picks one in the menu, the menu says so and
+// offers the switch, before the Skylander goes on (portal/older_hint.h: when). Once per start of the game, and never again
+// after "don't show this again" or once the switch was turned on there. Without this call there is no hint. Set once, before
+// the game runs; both settings are the game's own, on or off.
+struct OlderSkylanderHint {
+  std::string game;           // the game's name in the catalog
+  std::string full_strength;  // the setting that takes the weakness off
+  std::string wanted;         // the setting that keeps the hint, turned off by the menu
+};
+void SetOlderSkylanderHint(OlderSkylanderHint hint);
+
 // Frees the menu's textures; call before the immediate drawer goes away (ReXApp::OnShutdown).
+// A window that is closed never comes here: closing.h.
 void ShutdownPortalMenu();
 
 // A figure's picture.
@@ -141,14 +161,14 @@ struct FigureTrait {
 using FigureTraitProvider = std::function<std::optional<FigureTrait>(uint16_t id, uint16_t variant)>;
 void SetFigureTraitProvider(FigureTraitProvider provider);
 // A trait kept on the figure itself rather than given by the toy, e.g. the battle class an
-// Imaginators creation crystal's Imaginator was made with (FigureStats::creation_class). Asked
+// Imaginators creation crystal's Imaginator was made with (FigureStats::battle_class). Asked
 // first when the menu has a file of the figure (the one played last), else the provider above.
 using FigureStatsTraitProvider = std::function<std::optional<FigureTrait>(
     uint16_t id, uint16_t variant, const portal::FigureStats& stats)>;
 void SetFigureStatsTraitProvider(FigureStatsTraitProvider provider);
 
 // Pictures from the game's own files by key, for the menu's symbols: "element:magic" (the
-// element names in lower case, "light" and "dark" from Trap Team on), "ui:gold" (the game's
+// element names in lower case, "light" and "dark" from Trap Team on, "kaos" in Imaginators), "ui:gold" (the game's
 // gold symbol, for the gold amount and the upgrade prices), and the keys the upgrade and hat
 // data below name. Same rules as the figure pictures: return nullptr while loading; without one
 // the menu draws its own symbols.
@@ -210,6 +230,8 @@ void SetGameBusyProvider(std::function<bool()> busy);
 // controller, unless portal_menu_auto_open is off, a menu is already open or the portal isn't
 // the emulated one. Callable from any thread.
 void AutoOpenPortalMenu(uint32_t user);
+// Whether that opens a menu at all: its setting is on and no real portal is plugged in. Any thread.
+bool PortalMenuOpensByItself();
 
 // The same for a game that says it waits for a Skylander but not whose (Trap Team's portal script
 // only has "Player State - Need Toy"): opens the menu for the first player without a Skylander on
@@ -229,14 +251,33 @@ void AutoOpenPortalMenuForCompanion(uint32_t user, portal::Element element);
 // `element` if one is asked for too (an elemental gate), e.g. at SuperChargers' "place a land
 // vehicle" or its "wrong vehicle type" screen. Callable from any thread.
 void AutoOpenPortalMenuForVehicle(uint32_t user, int terrain, portal::Element element);
+// The same request from its first moment, before its element or terrain is known (Trap Team's comes up to 1.2 s after
+// it): opens nothing yet, but a menu the player opens meanwhile leaves the Skylander on, presses nothing (the menu's
+// pause, PauseGameWhileMenuOpen, is Start and then B) and puts the chosen figure on at once instead of waiting up to
+// 10 s for the game to be done with it. A player's villains were let go at every trap (Core of Light #249); either of
+// the two is the suspected cause, the capture's decision has a timer. Then one of the two above as usual. Callable from
+// any thread.
+void CompanionRequestNoticed();
 // The game stopped asking: a menu it opened closes again if nothing was chosen yet.
 void CompanionRequestEnded();
 
 // The game says player `user`'s Skylander is out of health (Swap Force's and the later games' Dead
 // state, the older games' "this Skylander needs a break"): its card in the menu gets a red cross
 // until it has been on the portal a while again without the game saying so (a new level). It
-// stays pickable. Any thread.
-void PlayerSkylanderTired(uint32_t user);
+// stays pickable. Any thread. `on_for`: only a Skylander that has been on the portal that long, for a game that tells
+// the moment of the fall (Spyro's Adventure): one put on just now isn't the one that fell, and a Nuzlocke run would
+// lose it for good.
+void PlayerSkylanderTired(uint32_t user, std::chrono::milliseconds on_for = std::chrono::milliseconds(0));
+
+// The same from a game that doesn't say whose Skylander fell (Trap Team): the one player's who has one on the portal, and
+// their menu opens to swap it. With several players nothing is marked and no menu opens: a wrong guess would take a
+// Skylander out of a Nuzlocke run for good. Any thread.
+void OnlySkylanderTired();
+
+// The portrait the game just drew for player `user`'s (0-3) Imaginator, `rgba` width * height * 4 bytes, rows top to
+// bottom: kept as its picture for the menu and the launcher (portal/imaginator_picture.h, Core of Light #296), the newest
+// each time. Nothing happens while that player's Skylander isn't a creation crystal. Any thread.
+void KeepImaginatorPicture(uint32_t user, int width, int height, std::vector<uint8_t> rgba);
 
 // The game wants back the Skylander player `user` took off and takes no other (Giants' "put the
 // Skylander back on the portal", 301_PortalError_ToyMissing, after it came off in a shop or a
@@ -251,19 +292,34 @@ bool PutBackWantedSkylander();
 // that then has to leave the shop another way. Any thread.
 uint32_t WantedBackCount();
 
+// The game says a level was finished (its own signal, the level as dev/where.h names it): in a
+// Soul Gem run its first finish frees Skylanders (run_rules.h), and the player sees who. Any thread.
+void LevelFinished(std::string_view level);
+
 // For the settings menu's Problem melden (problem_note.h), UI thread: the game's picture as it is
 // now (the guest output, without the menus over it) as RGBA, false without one; the figures on the
 // emulated portal ("Chop Chop (player 1), ..."); and a short message at the top of the screen.
 bool CaptureGamePicture(int& width, int& height, std::vector<uint8_t>& rgba);
 std::string PortalFiguresText();
 void ShowPortalToast(std::string text);
+// The same from any thread (a game hook's hint), in English or German as the menus are: the message goes to the UI
+// thread. Spyro's Adventure's "Player 3: press A to join" (Core of Light #183).
+void PostPortalToast(const char* en, const char* de, float seconds = 2.4f);
 
 // For a game integration that knows when the game shows its portal error screen ("too many
 // Skylanders / items on the portal", a figure it can't read; `reason` is the game's own reason
 // code, see magic_moment_watch.cpp): opens the portal check. It lists everything on the emulated
 // portal, marks what there is too much of, and takes off what the player picks, so a stuck error
 // screen can always be left. Only with the emulated portal and while no other menu is open.
+// Not for "too many Skylanders" while the portal holds no more Skylanders than the game has players
+// (SetPortalCheckPlayers): with one player in, a second figure brings up that screen with the game's own
+// "Press A to join", and the check's window took the second controller's A (it marked player 1's figure
+// to take off) so nobody could join that way (kit run 2026-12-08, Spyro's Adventure).
+// Reason 100 is the library's own: a vehicle lies there and the game takes none now, so the vehicle is marked.
 void ShowPortalCheck(uint32_t reason);
+// How many players the game can have at once, for ShowPortalCheck: 2 (the default), 3 with Spyro's
+// Adventure's experimental third player. Any thread.
+void SetPortalCheckPlayers(int players);
 // The game left its error screen: closes the portal check if it is still open.
 void ClosePortalCheck();
 
@@ -275,5 +331,34 @@ void CloseAutoOpenedPortalMenu();
 // menu opened with the button and waiting for the portal screen comes up 0.6 s later, just before
 // the game's "place your Skylander" text. Callable from any thread.
 void PortalScreenComing(uint32_t user);
+
+// The co-op guest's figure (network_figures.cpp), UI thread only. PlaceNetworkFigure puts it on a free slot for
+// `user` (one of `preferred` first, never another player's) and counts it as that player's: the slot, -1 when
+// none is free, -2 when it can't go on, -3 when the run's rules keep it off (as in the menu). TakeOffNetworkFigure
+// takes it off the slot and forgets whose it was.
+// `on_slot` hears the slot before the figure is there: the game's first write may come at once.
+int PlaceNetworkFigure(uint32_t user, const std::array<uint8_t, 1024>& data, const std::vector<int>& preferred,
+                       const std::function<void(int)>& on_slot);
+void TakeOffNetworkFigure(int slot);
+// Whether a Skylander of the host's PC is on the portal, so not a co-op guest's, an item, a trap or a vehicle.
+bool HostSkylanderOn();
+// The guest user the co-op guest on `user` plays as with the Skylander that goes on now: a lower player's place if that
+// player has none on (GuestPlaceOfUser), else `user`. Nothing while that player's portal menu is open: their Skylander may
+// be in hand and come back. UI thread only.
+std::optional<uint32_t> NetworkFigurePlayer(uint32_t user);
+// Runs `fn` on the UI thread (false before RegisterPortalMenu). Any thread.
+bool CallInMenuThread(std::function<void()> fn);
+
+// Where a player's Skylander is on the screen, for the swap wheel over it (portal_swap_wheel_place): the point above
+// its head, 0 .. 1 from the left and from the top of the game's picture; nullopt while it isn't there or not in view.
+// Called on the UI thread. Without one the wheel comes up at the health bar.
+struct ScreenPoint {
+  float x = 0, y = 0;
+  bool known = true;  // false: the player is in the game, but where isn't known (in a vehicle); at the health bar then
+};
+void SetPlayerScreenPoint(std::function<std::optional<ScreenPoint>(uint32_t user)> where);
+// The figure numbers (467 Enigma) of the Skylander a player has on the software portal, both halves of a swapped one.
+// UI thread only.
+std::vector<uint16_t> ToysOfPlayer(uint32_t user);
 
 }  // namespace skylanders

@@ -2,6 +2,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstdlib>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -19,9 +21,11 @@
 #include "portal_rex/input_pictures.h"
 #include "portal_rex/png_file.h"
 #include "portal_rex/portal_menu_input.h"
+#include "portal_rex/settings_schema.h"
+#include "portal_rex/sharper_pictures.h"
 
 REXCVAR_DEFINE_STRING(button_prompts, "auto", "Input",
-                      "The button prompts the game shows: auto (those of the controller connected at start: "
+                      "The button prompts the game shows: auto (those of the controller used last: "
                       "PlayStation or Nintendo, else the game's own), xbox (the game's own), playstation or "
                       "nintendo (our own icons in their place; Direct3D 12 only); read at start");
 
@@ -80,13 +84,75 @@ void UsePlayStationArt() {
   }
 }
 
-// The style to draw: the setting's, or with auto the one of the controller that came first, chosen once, when the
-// first prompt loads (the controllers are known by then; one plugged in later changes nothing until the next start).
-// None: the game's own Xbox prompts.
+// auto: the style shown now, as an int (a PromptStyle, or -1 for the game's own Xbox prompts).
+std::atomic<int> g_auto_style{-1};
+
+int StyleOfPad(const std::string& name) {
+  switch (input_pictures::PadKindOf(name)) {
+    case input_pictures::PadKind::kPlayStation:
+      return int(PromptStyle::kPlayStation);
+    case input_pictures::PadKind::kNintendo:
+      return int(PromptStyle::kNintendo);
+    default:  // an XInput pad (Xbox, Steam Input, DS4Windows) is named as one and keeps the game's own
+      return -1;
+  }
+}
+
+const char* StyleText(int style) {
+  return style < 0 ? "the game's own" : style == int(PromptStyle::kPlayStation) ? "playstation" : "nintendo";
+}
+
+// FollowLastPad's thread, stopped at exit (StopFollowing): it reads menu_input's devices, which the static destructors
+// take away (code review 2026-12-06).
+std::mutex g_follow_mutex;
+std::condition_variable g_follow_wake;
+bool g_follow_stop = false;  // guarded by g_follow_mutex
+std::thread g_follow;
+
+// auto, after the first choice: the controller that pressed a button last decides (Core of Light #183: a DualShock 3
+// in slot 1 kept PlayStation prompts for the whole session while another pad was played). Looked at four times a
+// second on a thread of its own (menu_input::LastPadName takes a lock). Another kind takes over only once it was the
+// last one pressed for 2 s, so two players with different controllers don't make the prompts flip back and forth
+// (each change draws every prompt texture again: RefreshTexturePatches, they load anew at the SDK's next frame).
+constexpr int kSteadySamples = 8;  // 2 s at 250 ms
+void FollowLastPad() {
+  int candidate = g_auto_style.load();
+  int steady = 0;
+  std::unique_lock lock(g_follow_mutex);
+  while (!g_follow_wake.wait_for(lock, std::chrono::milliseconds(250), [] { return g_follow_stop; })) {
+    lock.unlock();
+    const std::string name = menu_input::LastPadName();
+    const int style = name.empty() ? g_auto_style.load() : StyleOfPad(name);
+    if (style == g_auto_style.load()) {
+      steady = 0;
+    } else if (style != candidate) {
+      candidate = style;
+      steady = 1;
+    } else if (++steady >= kSteadySamples) {
+      steady = 0;
+      g_auto_style.store(style);
+      REXLOG_INFO("Button prompts: automatic, {} pressed last for 2 s -> {}", name, StyleText(style));
+      rex::graphics::RefreshTexturePatches();
+    }
+    lock.lock();
+  }
+}
+
+void StopFollowing() {
+  {
+    std::lock_guard lock(g_follow_mutex);
+    g_follow_stop = true;
+  }
+  g_follow_wake.notify_all();
+  if (g_follow.joinable()) g_follow.join();
+}
+
+// The style to draw: the setting's, or with auto first the one of the controller that came first, chosen when the
+// first prompt loads (the controllers are known by then), then the one of the controller that pressed a button last
+// (FollowLastPad). None: the game's own Xbox prompts.
 std::optional<PromptStyle> StyleNow() {
   if (!g_auto.load()) return g_style.load();
   static std::once_flag once;
-  static std::optional<PromptStyle> chosen;
   std::call_once(once, [] {
     // The first prompts load a few seconds after start, maybe before a pad has announced itself: up to 2 s for one,
     // on a replacement worker only (the game shows its own texture meanwhile), never on the GPU thread.
@@ -96,38 +162,35 @@ std::optional<PromptStyle> StyleNow() {
     for (int tries = 0;; ++tries) {
       uint32_t first = UINT32_MAX;
       for (const menu_input::ConnectedDevice& device : menu_input::ConnectedDevices()) {
-        if (device.keyboard || device.slot >= first) continue;
+        if (device.keyboard || device.guest || device.slot >= first) continue;  // the host's own pads name the prompts
         first = device.slot;
         name = device.name;
       }
       if (!name.empty() || !may_wait || tries >= 20) break;
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
-    // An XInput pad (Xbox, Steam Input, DS4Windows) is named as one and keeps the game's own.
-    switch (input_pictures::PadKindOf(name)) {
-      case input_pictures::PadKind::kPlayStation:
-        chosen = PromptStyle::kPlayStation;
-        break;
-      case input_pictures::PadKind::kNintendo:
-        chosen = PromptStyle::kNintendo;
-        break;
-      default:
-        break;
-    }
+    const int style = StyleOfPad(name);
+    g_auto_style.store(style);
     REXLOG_INFO("Button prompts: automatic, {} -> {}", name.empty() ? std::string("no controller") : name,
-                !chosen ? "the game's own" : *chosen == PromptStyle::kPlayStation ? "playstation" : "nintendo");
+                StyleText(style));
+    // Registered after g_follow was made, so it runs before g_follow's destructor (which would end the program on a
+    // thread still running).
+    g_follow = std::thread(FollowLastPad);
+    std::atexit(StopFollowing);
   });
-  return chosen;
+  const int style = g_auto_style.load();
+  if (style < 0) return std::nullopt;
+  return PromptStyle(style);
 }
 
 // The SDK's texture patches (rex/graphics/texture_patch.h): `user` is the table entry. They run on a replacement
 // worker.
-bool PatchTexture(uint64_t, uint32_t width, uint32_t height, const uint8_t*, size_t, std::vector<uint8_t>& dds,
+bool PatchTexture(uint64_t, uint32_t width, uint32_t height, const uint8_t* data, size_t size, std::vector<uint8_t>& dds,
                   void* user) {
   const PromptTexture& t = *static_cast<const PromptTexture*>(user);
   if (width != t.width || height != t.height) return false;
   const std::optional<PromptStyle> style = StyleNow();
-  if (!style) return false;
+  if (!style) return MakeSharper(width, height, data, size, dds);  // the game's own, with smooth edges
   dds = portal::EncodeDdsDxt5(portal::DrawPromptIcon(*style, t.button, kIconSize, t.flipped), kIconSize);
   return !dds.empty();
 }
@@ -165,9 +228,10 @@ void UseButtonPrompts(std::string_view game) {
     if (!g_auto.load()) REXLOG_INFO("Button prompts: none known for {}, the game's own stay", game);
     return;
   }
-  // The games' own setting (gpu_backend: any = Direct3D 12 where there is one, d3d12, vulkan): the SDK replaces
-  // textures in its Direct3D 12 texture cache only.
-  if (rex::cvar::GetFlagByName("gpu_backend") == "vulkan") {
+  // The games' own setting (gpu_backend: any = Direct3D 12 where there is one, d3d12, vulkan, native): the SDK
+  // replaces textures in its Direct3D 12 texture cache only; the native renderer (settings_schema.h) is Vulkan,
+  // and so is its fallback.
+  if (VulkanRenderer()) {
     REXLOG_INFO("Button prompts: the Vulkan renderer can't replace textures, the game's own stay");
     return;
   }
@@ -187,17 +251,19 @@ void UseButtonPrompts(std::string_view game) {
 
 void AddButtonPromptsSetting(SettingsPage& page, std::string_view game) {
   if (!HasButtonPrompts(game)) return;
-  Setting s{"button_prompts", "Button prompts", "Tastensymbole",
-            "Which buttons the game's prompts show. Automatic: those of the controller connected when the game "
-            "starts (a PlayStation or Nintendo one; others, and pads through Steam Input, show Xbox). Nintendo's "
-            "go by position: the bottom button is B. The PlayStation icons are by Laytonator2, the others this "
-            "project's own. Takes effect when the game "
-            "starts again; with the Vulkan renderer the game keeps its own.",
-            "Welche Tasten die Hinweise des Spiels zeigen. Automatisch: die des Controllers, der beim Spielstart "
-            "angeschlossen ist (PlayStation oder Nintendo; andere und Controller \xC3\xBC" "ber Steam Input zeigen "
-            "Xbox). Nintendo nach Lage: die untere Taste ist B. Die PlayStation-Symbole sind von Laytonator2, die "
-            "anderen eigene dieses Projekts. Wirkt beim "
-            "n\xC3\xA4" "chsten Spielstart; mit dem Vulkan-Renderer bleiben die des Spiels.",
+  Setting s{"button_prompts", "Button icons", "Tastensymbole",
+            "Which buttons the game shows in its hints.\n"
+            "Automatic: those of the controller you used last. PlayStation and Nintendo controllers get their own "
+            "icons, all others, and any through Steam Input, show Xbox.\n"
+            "Nintendo: by position, the bottom button is B.\n"
+            "\n"
+            "With Vulkan the game keeps its own icons. The PlayStation icons are by Laytonator2.",
+            "Welche Tasten das Spiel in seinen Hinweisen zeigt.\n"
+            "Automatisch: die des Controllers, den du zuletzt benutzt hast. PlayStation- und Nintendo-Controller "
+            "haben eigene Symbole, alle anderen zeigen Xbox, auch Controller \xC3\xBC" "ber Steam Input.\n"
+            "Nintendo: nach Lage, die untere Taste ist B.\n"
+            "\n"
+            "Mit Vulkan beh\xC3\xA4lt das Spiel seine eigenen Symbole. Die PlayStation-Symbole sind von Laytonator2.",
             {{"auto", "Automatic", "Automatisch"},
              {"xbox", "Xbox", "Xbox"},
              {"playstation", "PlayStation", "PlayStation"},

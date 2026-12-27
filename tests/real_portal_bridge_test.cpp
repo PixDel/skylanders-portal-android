@@ -6,8 +6,8 @@
 #include <cstdlib>
 #include <deque>
 #include <filesystem>
-#include <thread>
 #include <initializer_list>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -36,6 +36,17 @@ int FirstFigure(const SoftwarePortal& p) {
     if (p.HasFigure(slot)) return slot;
   }
   return -1;
+}
+
+// The bridge's time in here. It only moves in RunFor and Wait: by the PC's clock a busy PC fitted hardly a step into
+// 50 ms, or let a pause run out between two of them, and another check failed each time (2026-12-24).
+std::chrono::steady_clock::time_point g_now{std::chrono::hours(1)};
+
+void Wait(std::chrono::microseconds time) { g_now += time; }
+
+RealPortalBridge::Options Timed(RealPortalBridge::Options options) {
+  options.now = [] { return g_now; };
+  return options;
 }
 
 void Run(RealPortalBridge& bridge, PortalDevice* real, int steps = 400) {
@@ -120,21 +131,49 @@ class Habits final : public PortalDevice {
   std::deque<Report> fake_;
 };
 
-// Steps for a while, for the bridge's time-based rules. Not sleeping between them: a 1 ms sleep is
-// about 15 ms on Windows' default timer, too few steps to read a figure (one block a step).
-void RunFor(RealPortalBridge& bridge, PortalDevice* real, std::chrono::milliseconds total) {
-  const auto end = std::chrono::steady_clock::now() + total;
-  while (std::chrono::steady_clock::now() < end) {
-    bridge.Step(real);
-    std::this_thread::yield();
+// The emulated portal with a game that writes block `block` right after the toy's own came in, before the bridge goes on.
+class WritesBehind final : public SoftwarePortal {
+ public:
+  bool FillBlock(int slot, int filled, std::span<const uint8_t> bytes) override {
+    const bool taken = SoftwarePortal::FillBlock(slot, filled, bytes);
+    if (taken && filled == block) GameWrite(*this, slot, filled, 0x77);
+    return taken;
   }
+  int block = -1;
+};
+
+// The emulated portal whose slot gets another real toy's copy (still loading) right after the last block of the first one's.
+class SwapsBehind final : public SoftwarePortal {
+ public:
+  bool FillBlock(int slot, int filled, std::span<const uint8_t> bytes) override {
+    const bool taken = SoftwarePortal::FillBlock(slot, filled, bytes);
+    if (taken && filled == int(kBlockCount) - 1) {
+      RemoveFigure(slot);
+      PlaceLoadingFigure(slot, other, std::bitset<kBlockCount>{}.set().reset(63), std::nullopt);
+    }
+    return taken;
+  }
+  FigureData other{};
+};
+
+// Steps for a while of the bridge's time, for its time-based rules: a step every quarter of a millisecond.
+constexpr std::chrono::microseconds kStep{250};
+
+void RunFor(RealPortalBridge& bridge, PortalDevice* real, std::chrono::milliseconds total) {
+  for (const auto end = g_now + total; g_now < end; Wait(kStep)) bridge.Step(real);
 }
+
+// The figures here have no save areas with checksums: their saves count as finished after half a second without a write of
+// the game's (toy_save.h). Whole saves, and what goes wrong with them, are in toy_save_test.cpp.
+constexpr std::chrono::milliseconds kSaved{700};
 
 }  // namespace
 
 int main() {
+  // A folder of this run's own: two runs at once took each other's files away.
   const std::filesystem::path dir =
-      std::filesystem::temp_directory_path() / "skylanders_bridge_test";
+      std::filesystem::temp_directory_path() /
+      ("skylanders_bridge_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
   std::filesystem::remove_all(dir);
   const FigureData chop = CreateBlankFigure(30, 0, {0x11, 0x22, 0x33, 0x44});
 
@@ -143,7 +182,7 @@ int main() {
   {
     SoftwarePortal real, emulated;
     std::vector<int> arrived;
-    RealPortalBridge bridge(&emulated, {dir, nullptr, [&](int slot) { arrived.push_back(slot); }});
+    RealPortalBridge bridge(&emulated, Timed({dir, nullptr, [&](int slot) { arrived.push_back(slot); }}));
     real.PlaceFigure(0, chop);
     Run(bridge, &real);
     const int copy = FirstFigure(emulated);
@@ -159,7 +198,7 @@ int main() {
 
     // What the game writes to the copy goes onto the real figure; the identity blocks and the
     // sector trailers never do.
-    emulated.SetWriteCallback([&](int slot, const FigureData& data,
+    emulated.SetWriteCallback([&](int slot, const WrittenFigure& data,
                                   const std::optional<std::filesystem::path>&) {
       bridge.OnEmulatedWrite(slot, data);
     });
@@ -167,15 +206,20 @@ int main() {
     GameWrite(emulated, copy, 9, 0xCD);
     GameWrite(emulated, copy, 1, 0xEE);   // identity
     GameWrite(emulated, copy, 11, 0xEE);  // sector trailer
-    Run(bridge, &real);
+    RunFor(bridge, &real, kSaved);
     const auto on_real = real.Figure(0);
     CHECK(on_real && BlockIs(*on_real, 8, 0xAB));
     CHECK(on_real && BlockIs(*on_real, 9, 0xCD));
     CHECK(on_real && !BlockIs(*on_real, 1, 0xEE));
     CHECK(on_real && !BlockIs(*on_real, 11, 0xEE));
 
-    // The portal menu lifts the copy and puts it back into another slot: writes follow it.
-    const FigureData copy_data = *emulated.Figure(copy);
+    // The portal menu lifts the copy and puts it back into another slot: writes follow it. With its own identity again: since
+    // the write to block 1 the game reads it as another toy, and nothing of that one goes onto this one.
+    GameWrite(emulated, copy, 13, 0x5C);
+    RunFor(bridge, &real, kSaved);
+    CHECK(real.Figure(0) && !BlockIs(*real.Figure(0), 13, 0x5C));
+    FigureData copy_data = *emulated.Figure(copy);
+    std::copy_n(chop.begin(), 2 * kBlockSize, copy_data.begin());
     emulated.RemoveFigure(copy);
     Run(bridge, &real, 20);
     CHECK(!bridge.IsCopySlot(copy));
@@ -183,7 +227,7 @@ int main() {
     Run(bridge, &real, 20);
     CHECK(bridge.IsCopySlot(3));
     GameWrite(emulated, 3, 12, 0x5A);
-    Run(bridge, &real);
+    RunFor(bridge, &real, kSaved);
     CHECK(real.Figure(0) && BlockIs(*real.Figure(0), 12, 0x5A));
 
     // Lifted off the real portal: the copy goes, other figures stay.
@@ -199,7 +243,7 @@ int main() {
   // Two figures on the real portal; unplugging it takes both copies off.
   {
     SoftwarePortal real, emulated;
-    RealPortalBridge bridge(&emulated, {dir, nullptr, nullptr});
+    RealPortalBridge bridge(&emulated, Timed({dir, nullptr, nullptr}));
     real.PlaceFigure(0, chop);
     real.PlaceFigure(1, CreateBlankFigure(14, 0, {0x05, 0x06, 0x07, 0x08}));
     Run(bridge, &real);
@@ -220,13 +264,13 @@ int main() {
     Habits real(&inner);
     size_t reads_of_first_at_second = 0;
     int arrivals = 0;
-    RealPortalBridge bridge(&emulated, {dir, nullptr, [&](int) {
+    RealPortalBridge bridge(&emulated, Timed({dir, nullptr, [&](int) {
       if (++arrivals == 2) {
         reads_of_first_at_second = size_t(std::count_if(real.sent.begin(), real.sent.end(), [](const Report& r) {
           return r[0] == 'Q' && (r[1] & 0x0F) == 0;
         }));
       }
-    }});
+    }}));
     inner.PlaceFigure(0, chop);
     inner.PlaceFigure(1, CreateBlankFigure(14, 0, {0x05, 0x06, 0x07, 0x08}));
     Run(bridge, &real);
@@ -240,7 +284,7 @@ int main() {
   // checks nothing breaks and the figures stay).
   {
     SoftwarePortal real, emulated;
-    RealPortalBridge bridge(&emulated, {dir, nullptr, nullptr});
+    RealPortalBridge bridge(&emulated, Timed({dir, nullptr, nullptr}));
     real.PlaceFigure(2, chop);
     bridge.OnLight(Cmd({'C', 0xFF, 0x00, 0x00}));
     Run(bridge, &real);
@@ -250,7 +294,7 @@ int main() {
   // A backup with other data (the figure played from the menu meanwhile) is kept, not overwritten.
   {
     SoftwarePortal real, emulated;
-    RealPortalBridge bridge(&emulated, {dir, nullptr, nullptr});
+    RealPortalBridge bridge(&emulated, Timed({dir, nullptr, nullptr}));
     FigureData played = chop;
     played[8 * kBlockSize] ^= 0xFF;
     const std::filesystem::path backup = dir / "Chop Chop 44332211.dump";
@@ -269,7 +313,7 @@ int main() {
     real.miss_first_activate = true;
     RealPortalBridge::Options options{dir, nullptr, nullptr};
     options.restart_after = std::chrono::milliseconds(20);
-    RealPortalBridge bridge(&emulated, options);
+    RealPortalBridge bridge(&emulated, Timed(options));
     inner.PlaceFigure(0, chop);
     RunFor(bridge, &real, std::chrono::milliseconds(300));
     CHECK(FirstFigure(emulated) == kMaxFigures - 1);
@@ -289,7 +333,7 @@ int main() {
     real.miss_first_activate = true;  // so the portal isn't on when the stale status comes
     RealPortalBridge::Options options{dir, nullptr, nullptr};
     options.restart_after = std::chrono::milliseconds(20);
-    RealPortalBridge bridge(&emulated, options);
+    RealPortalBridge bridge(&emulated, Timed(options));
     inner.PlaceFigure(0, chop);
     RunFor(bridge, &real, std::chrono::milliseconds(300));
     CHECK(FirstFigure(emulated) == kMaxFigures - 1);
@@ -307,7 +351,7 @@ int main() {
   {
     SoftwarePortal inner, emulated;
     Habits real(&inner);
-    RealPortalBridge bridge(&emulated, {dir, nullptr, nullptr});
+    RealPortalBridge bridge(&emulated, Timed({dir, nullptr, nullptr}));
     bridge.OnLight(Cmd({'J', 0x00, 0x10, 0x00, 0x00}));  // left, replaced below
     bridge.OnLight(Cmd({'J', 0x00, 0xFF, 0xC8, 0x00}));  // left, the newest
     bridge.OnLight(Cmd({'J', 0x01, 0x00, 0xFF, 0x00}));  // right
@@ -336,7 +380,7 @@ int main() {
   {
     SoftwarePortal inner, emulated;
     Habits real(&inner);
-    RealPortalBridge bridge(&emulated, {dir, nullptr, nullptr});
+    RealPortalBridge bridge(&emulated, Timed({dir, nullptr, nullptr}));
     inner.PlaceFigure(0, chop);
     bridge.OnLight(Cmd({'L', 0x00, 0x7C, 0x4A}));
     RunFor(bridge, &real, std::chrono::milliseconds(300));
@@ -355,13 +399,12 @@ int main() {
   {
     SoftwarePortal inner, emulated;
     Habits real(&inner);
-    RealPortalBridge bridge(&emulated, {dir, nullptr, nullptr});
+    RealPortalBridge bridge(&emulated, Timed({dir, nullptr, nullptr}));
     bridge.OnLight(Cmd({'L', 0x01, 0x00}));
-    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(700);
-    for (uint8_t fade = 0; std::chrono::steady_clock::now() < end; ++fade) {
+    const auto end = g_now + std::chrono::milliseconds(700);
+    for (uint8_t fade = 0; g_now < end; ++fade, Wait(kStep)) {
       bridge.OnLight(Cmd({'J', 0x00, fade, 0x00, 0x00}));
       bridge.Step(&real);
-      std::this_thread::yield();
     }
     const auto sent = [&](uint8_t command) {
       return std::count_if(real.sent.begin(), real.sent.end(), [&](const Report& r) { return r[0] == command; });
@@ -370,21 +413,22 @@ int main() {
     CHECK(sent('J') >= 2);
   }
 
-  // Core of Light #153 3: the trap light (L side 1) as the game sends it: going on or off always gets a line, a
-  // value change at most one per 50 ms, a repeat none, and the other lights none (the usb log has their on / off).
+  // Core of Light #153 3: the lights as the game sends them, each on its own: going on or off always gets a line, a
+  // value change at most one per 50 ms, a repeat none; the trap light (L side 1), a side light and a fade (J) are
+  // named apart.
   {
     SoftwarePortal emulated;
     std::vector<std::string> lines;
     RealPortalBridge::Options options{dir, nullptr, nullptr};
     options.log = [&](const std::string& line) { lines.push_back(line); };
-    RealPortalBridge bridge(&emulated, options);
+    RealPortalBridge bridge(&emulated, Timed(options));
     bridge.OnLight(Cmd({'L', 0x01, 0xFF, 0xFF, 0xFF}));  // on: a line
     bridge.OnLight(Cmd({'L', 0x01, 0xFF, 0xFF, 0xFF}));  // the same again: none
     bridge.OnLight(Cmd({'L', 0x01, 0xC0, 0xC0, 0xC0}));  // a step within 50 ms: none
-    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    Wait(std::chrono::milliseconds(60));
     bridge.OnLight(Cmd({'L', 0x01, 0x80, 0x80, 0x80}));  // a pulse's lower step after 50 ms: a line
-    bridge.OnLight(Cmd({'L', 0x00, 0x0C, 0x00, 0x00}));  // a side light: none
-    bridge.OnLight(Cmd({'J', 0x01, 0x12, 0x12, 0xE5}));  // J side 1 isn't the trap light: none
+    bridge.OnLight(Cmd({'L', 0x00, 0x0C, 0x00, 0x00}));  // a side light: a line of its own
+    bridge.OnLight(Cmd({'J', 0x01, 0x12, 0x12, 0xE5}));  // a fade on side 1: a line of its own
     bridge.OnLight(Cmd({'L', 0x01, 0x00, 0x00, 0x00}));  // off, within 50 ms: a line all the same
     const auto trap = std::count_if(lines.begin(), lines.end(), [](const std::string& l) {
       return l.find("the game sets the trap light") != std::string::npos;
@@ -396,6 +440,508 @@ int main() {
     CHECK(std::none_of(lines.begin(), lines.end(), [](const std::string& l) {
       return l.find("trap light: 4c 01 c0") != std::string::npos;
     }));
+    CHECK(std::any_of(lines.begin(), lines.end(), [](const std::string& l) {
+      return l.find("sets a side light: 4c 00 0c") != std::string::npos;
+    }));
+    CHECK(std::any_of(lines.begin(), lines.end(), [](const std::string& l) {
+      return l.find("fades a light: 4a 01 12 12 e5") != std::string::npos;
+    }));
+  }
+
+  // The pacing and the budget are per light (2026-12-01 review): a side light's line right before the trap light's
+  // next step doesn't hold that step back, and a side light that used up its lines leaves the trap light's alone.
+  {
+    SoftwarePortal emulated;
+    std::vector<std::string> lines;
+    RealPortalBridge::Options options{dir, nullptr, nullptr};
+    options.log = [&](const std::string& line) { lines.push_back(line); };
+    RealPortalBridge bridge(&emulated, Timed(options));
+    bridge.OnLight(Cmd({'L', 0x01, 0xFF, 0xFF, 0xFF}));  // the trap light on: a line
+    Wait(std::chrono::milliseconds(60));
+    bridge.OnLight(Cmd({'L', 0x00, 0x0C, 0x00, 0x00}));  // a side light: a line
+    bridge.OnLight(Cmd({'L', 0x01, 0x80, 0x80, 0x80}));  // the trap light's step right after it: a line too
+    CHECK(std::count_if(lines.begin(), lines.end(), [](const std::string& l) {
+            return l.find("trap light: 4c 01 80 80 80") != std::string::npos;
+          }) == 1);
+    for (int i = 0; i < 300; ++i) {  // a side light going on and off: a line each, until its own budget is gone
+      bridge.OnLight(Cmd({'L', 0x02, uint8_t(i % 2 ? 0x00 : 0x30), 0x00, 0x00}));
+    }
+    const auto side = std::count_if(lines.begin(), lines.end(), [](const std::string& l) {
+      return l.find("sets a side light: 4c 02") != std::string::npos;
+    });
+    CHECK(side == 200);
+    bridge.OnLight(Cmd({'L', 0x01, 0x00, 0x00, 0x00}));  // the trap light off: still a line
+    CHECK(std::any_of(lines.begin(), lines.end(), [](const std::string& l) {
+      return l.find("trap light: 4c 01 00 00 00") != std::string::npos;
+    }));
+  }
+
+  // Core of Light #153 4: the trap light like the Wii U / Xbox One (Options::trap_light_like_wiiu). The game's own
+  // trap light (full white when it reads the trap) reaches the portal dark; a side light the game sets goes onto the
+  // trap light too, and two seconds after the last such step the trap light is dark again. Off: as the game sends it
+  // (while its speaker is on).
+  {
+    SoftwarePortal inner, emulated;
+    Habits real(&inner);
+    bool on = true;
+    RealPortalBridge::Options options{dir, nullptr, nullptr};
+    options.trap_light_like_wiiu = [&on] { return on; };
+    RealPortalBridge bridge(&emulated, Timed(options));
+    const auto trap_sent = [&real] {
+      std::vector<Report> out;
+      for (const Report& r : real.sent) {
+        if (r[0] == 'L' && r[1] == 1) out.push_back(r);
+      }
+      return out;
+    };
+    bridge.OnLight(Cmd({'L', 0x01, 0xFF, 0xFF, 0xFF}));  // the trap is read: full white from the game
+    RunFor(bridge, &real, std::chrono::milliseconds(700));
+    auto trap = trap_sent();
+    CHECK(!trap.empty() && trap.back()[2] == 0 && trap.back()[3] == 0 && trap.back()[4] == 0);  // dark
+    bridge.OnLight(Cmd({'L', 0x00, 0x00, 0x00, 0xCE}));  // a summon flash on the left side
+    RunFor(bridge, &real, std::chrono::milliseconds(400));
+    trap = trap_sent();
+    CHECK(!trap.empty() && trap.back()[2] == 0xFF && trap.back()[3] == 0xFF && trap.back()[4] == 0xFF);  // white
+    bridge.OnLight(Cmd({'L', 0x01, 0xFF, 0xFF, 0xFF}));  // the game's trap light meanwhile: the flash stays
+    RunFor(bridge, &real, std::chrono::milliseconds(300));
+    trap = trap_sent();
+    CHECK(!trap.empty() && trap.back()[4] == 0xFF);
+    RunFor(bridge, &real, std::chrono::milliseconds(2200));  // the flash's time is over
+    trap = trap_sent();
+    CHECK(!trap.empty() && trap.back()[2] == 0 && trap.back()[3] == 0 && trap.back()[4] == 0);
+    on = false;  // off: the game's own trap light goes out as it is
+    bridge.OnSpeakerSwitch(Cmd({'M', 0x01}));
+    bridge.OnLight(Cmd({'L', 0x01, 0x80, 0x80, 0x80}));
+    RunFor(bridge, &real, std::chrono::milliseconds(400));
+    trap = trap_sent();
+    CHECK(!trap.empty() && trap.back()[2] == 0x80);
+  }
+
+  // Core of Light #153 5: the Wii U trap light's edges. No trap read: a side light isn't copied. A flash that hasn't
+  // gone out yet survives the game's own trap light right behind it. The trap coming out ends a flash at once, and
+  // the setting turned off puts the game's own trap light back.
+  {
+    SoftwarePortal inner, emulated;
+    Habits real(&inner);
+    bool on = true;
+    RealPortalBridge::Options options{dir, nullptr, nullptr};
+    options.trap_light_like_wiiu = [&on] { return on; };
+    RealPortalBridge bridge(&emulated, Timed(options));
+    const auto last_trap = [&real]() -> std::optional<Report> {
+      std::optional<Report> out;
+      for (const Report& r : real.sent) {
+        if (r[0] == 'L' && r[1] == 1) out = r;
+      }
+      return out;
+    };
+    bridge.OnLight(Cmd({'L', 0x02, 0x18, 0xE6, 0x00}));  // a side light, no trap read yet
+    RunFor(bridge, &real, std::chrono::milliseconds(700));
+    CHECK(!last_trap());  // nothing on the trap light
+    bridge.OnLight(Cmd({'L', 0x01, 0xFF, 0xFF, 0xFF}));  // the trap is read
+    bridge.OnLight(Cmd({'L', 0x00, 0x00, 0x00, 0x92}));  // a flash ...
+    bridge.OnLight(Cmd({'L', 0x01, 0xFF, 0xFF, 0xFF}));  // ... and the game's trap light right behind it
+    RunFor(bridge, &real, std::chrono::milliseconds(400));
+    auto trap = last_trap();
+    CHECK(trap && (*trap)[2] == 0xFF && (*trap)[3] == 0xFF && (*trap)[4] == 0xFF);  // the flash went out, not dark
+    bridge.OnLight(Cmd({'L', 0x01, 0x00, 0x00, 0x00}));  // the trap comes out during the flash
+    RunFor(bridge, &real, std::chrono::milliseconds(400));
+    trap = last_trap();
+    CHECK(trap && (*trap)[2] == 0 && (*trap)[3] == 0 && (*trap)[4] == 0);
+    bridge.OnLight(Cmd({'L', 0x00, 0x00, 0x00, 0xCE}));  // a side light with no trap in: not copied
+    RunFor(bridge, &real, std::chrono::milliseconds(400));
+    trap = last_trap();
+    CHECK(trap && (*trap)[4] == 0);
+    bridge.OnLight(Cmd({'L', 0x01, 0xFF, 0xFF, 0xFF}));  // a trap again: dark while the setting is on
+    RunFor(bridge, &real, std::chrono::milliseconds(400));
+    trap = last_trap();
+    CHECK(trap && (*trap)[2] == 0);
+    bridge.OnSpeakerSwitch(Cmd({'M', 0x01}));
+    on = false;  // turned off while the villain talks: the game's white comes back without a new command
+    RunFor(bridge, &real, std::chrono::milliseconds(400));
+    trap = last_trap();
+    CHECK(trap && (*trap)[2] == 0xFF && (*trap)[3] == 0xFF && (*trap)[4] == 0xFF);
+    on = true;  // and on again: dark without waiting for the game's next trap light command
+    RunFor(bridge, &real, std::chrono::milliseconds(400));
+    trap = last_trap();
+    CHECK(trap && (*trap)[2] == 0 && (*trap)[3] == 0 && (*trap)[4] == 0);
+  }
+
+  // Core of Light #153 6 (2026-12-03): a flash is a ramp from dim to bright, and the portal gets the newest step only
+  // every 100 ms: whatever step that is, the trap light is full white (the Wii U's, a player told us), and a side light
+  // going off during the flash doesn't darken it.
+  {
+    SoftwarePortal inner, emulated;
+    Habits real(&inner);
+    RealPortalBridge::Options options{dir, nullptr, nullptr};
+    options.trap_light_like_wiiu = [] { return true; };
+    RealPortalBridge bridge(&emulated, Timed(options));
+    bridge.OnLight(Cmd({'L', 0x01, 0xFF, 0xFF, 0xFF}));  // the trap is read
+    RunFor(bridge, &real, std::chrono::milliseconds(300));
+    for (const uint8_t step : {0x02, 0x34, 0x6D, 0xAB, 0xE1}) {
+      bridge.OnLight(Cmd({'L', 0x00, step, 0x00, 0x00}));
+      RunFor(bridge, &real, std::chrono::milliseconds(50));
+    }
+    bridge.OnLight(Cmd({'L', 0x02, 0x00, 0x00, 0x00}));  // the other side goes off
+    RunFor(bridge, &real, std::chrono::milliseconds(300));
+    // White all along, rising while it fades in (never back down during the flash), full at the end.
+    bool white_rising = true;
+    int lit = 0;
+    uint8_t before = 0, last_lit = 0;
+    for (const Report& r : real.sent) {
+      if (r[0] != 'L' || r[1] != 1 || !(r[2] || r[3] || r[4])) continue;
+      ++lit;
+      white_rising = white_rising && r[2] == r[3] && r[3] == r[4] && r[2] >= before;
+      before = last_lit = r[2];
+    }
+    CHECK(lit > 0 && white_rising && last_lit == 0xFF);
+    bridge.OnLight(Cmd({'L', 0x00, 0x00, 0x37, 0x2F}));  // a dim mixed colour: white too
+    RunFor(bridge, &real, std::chrono::milliseconds(300));
+    std::optional<Report> last;
+    for (const Report& r : real.sent) {
+      if (r[0] == 'L' && r[1] == 1) last = r;
+    }
+    CHECK(last && (*last)[2] == 0xFF && (*last)[3] == 0xFF && (*last)[4] == 0xFF);
+  }
+
+  // Core of Light #153 8 (2026-12-04, the player's clip: dark through a whole line): a line without the game's side
+  // light flashes lights the trap light from the voice alone (OnVoice), full while it talks, dark again after the
+  // pause; silence never lights it, and without a trap read the voice (Kaos) leaves it dark.
+  {
+    SoftwarePortal inner, emulated;
+    Habits real(&inner);
+    RealPortalBridge::Options options{dir, nullptr, nullptr};
+    options.trap_light_like_wiiu = [] { return true; };
+    RealPortalBridge bridge(&emulated, Timed(options));
+    const auto last_trap = [&real]() -> std::optional<Report> {
+      std::optional<Report> out;
+      for (const Report& r : real.sent) {
+        if (r[0] == 'L' && r[1] == 1) out = r;
+      }
+      return out;
+    };
+    const auto dark = [](const std::optional<Report>& r) { return !r || ((*r)[2] == 0 && (*r)[3] == 0 && (*r)[4] == 0); };
+    for (int i = 0; i < 8; ++i) {  // Kaos without a trap: no light
+      bridge.OnVoice(true);
+      RunFor(bridge, &real, std::chrono::milliseconds(25));
+    }
+    RunFor(bridge, &real, std::chrono::milliseconds(200));
+    CHECK(dark(last_trap()));
+    bridge.OnLight(Cmd({'L', 0x01, 0xFF, 0xFF, 0xFF}));  // the trap is read
+    RunFor(bridge, &real, std::chrono::milliseconds(300));
+    CHECK(dark(last_trap()));
+    for (int i = 0; i < 8; ++i) {  // silence: still dark
+      bridge.OnVoice(false);
+      RunFor(bridge, &real, std::chrono::milliseconds(25));
+    }
+    CHECK(dark(last_trap()));
+    for (int i = 0; i < 24; ++i) {  // 0.6 s of a line, no side light at all
+      bridge.OnVoice(true);
+      RunFor(bridge, &real, std::chrono::milliseconds(25));
+    }
+    auto trap = last_trap();
+    CHECK(trap && (*trap)[2] == 0xFF && (*trap)[3] == 0xFF && (*trap)[4] == 0xFF);  // full white while it talks
+    for (int i = 0; i < 60; ++i) {  // 1.5 s of quiet: the hold, then the fade out
+      bridge.OnVoice(false);
+      RunFor(bridge, &real, std::chrono::milliseconds(25));
+    }
+    CHECK(dark(last_trap()));
+  }
+
+  // Core of Light #153 10 (2026-12-15, the light starts late compared with the voice): while the game fades the side
+  // lights all the time, the next light out after a line starts is the trap light, at half or more; the side lights
+  // still get their turns while the villain talks.
+  {
+    SoftwarePortal inner, emulated;
+    Habits real(&inner);
+    RealPortalBridge::Options options{dir, nullptr, nullptr};
+    options.trap_light_like_wiiu = [] { return true; };
+    RealPortalBridge bridge(&emulated, Timed(options));
+    uint8_t fade = 0;
+    const auto run = [&](int rounds, bool voice) {  // 25 ms each, every side light changed in each
+      for (int i = 0; i < rounds; ++i) {
+        ++fade;
+        for (const uint8_t side : {0x00, 0x01, 0x02}) bridge.OnLight(Cmd({'J', side, fade, 0x10, 0x10}));
+        bridge.OnVoice(voice);
+        RunFor(bridge, &real, std::chrono::milliseconds(25));
+      }
+    };
+    bridge.OnLight(Cmd({'L', 0x01, 0xFF, 0xFF, 0xFF}));  // the trap is read
+    RunFor(bridge, &real, std::chrono::milliseconds(300));
+    for (int line = 0; line < 4; ++line) {
+      run(20 + line * 4, false);  // quiet, ending at another side light's turn each time
+      const size_t before = real.sent.size();
+      run(24, true);
+      std::vector<Report> lights;
+      for (size_t i = before; i < real.sent.size(); ++i) {
+        const uint8_t cmd = real.sent[i][0];
+        if (cmd == 'C' || cmd == 'J' || cmd == 'L') lights.push_back(real.sent[i]);
+      }
+      CHECK(!lights.empty() && lights[0][0] == 'L' && lights[0][1] == 1 && lights[0][2] >= 0x80);
+      CHECK(std::count_if(lights.begin(), lights.end(), [](const Report& r) { return r[0] == 'J'; }) >= 2);
+      CHECK(std::any_of(lights.begin(), lights.end(), [](const Report& r) {
+        return r[0] == 'L' && r[1] == 1 && r[2] == 0xFF;
+      }));
+      run(40, false);  // the hold and the fade out
+    }
+  }
+  // Core of Light #153 9 (2026-12-04, the player with the Wii U: "as soon as the talking ends the fade should happen,
+  // not 2 seconds after"): a line with both the game's side light steps and the voice goes down with the voice, not
+  // two seconds after the last step; a step after a long silence still holds the full two seconds (no voice there).
+  {
+    SoftwarePortal inner, emulated;
+    Habits real(&inner);
+    RealPortalBridge::Options options{dir, nullptr, nullptr};
+    options.trap_light_like_wiiu = [] { return true; };
+    RealPortalBridge bridge(&emulated, Timed(options));
+    const auto last_trap = [&real]() -> std::optional<Report> {
+      std::optional<Report> out;
+      for (const Report& r : real.sent) {
+        if (r[0] == 'L' && r[1] == 1) out = r;
+      }
+      return out;
+    };
+    const auto dark = [](const std::optional<Report>& r) { return !r || ((*r)[2] == 0 && (*r)[3] == 0 && (*r)[4] == 0); };
+    bridge.OnLight(Cmd({'L', 0x01, 0xFF, 0xFF, 0xFF}));  // the trap is read
+    RunFor(bridge, &real, std::chrono::milliseconds(300));
+    bridge.OnLight(Cmd({'L', 0x00, 0x00, 0x00, 0xCE}));  // the game's flash step right as the line starts
+    for (int i = 0; i < 24; ++i) {  // 0.6 s of the line, with one more flash step half way
+      bridge.OnVoice(true);
+      if (i == 12) bridge.OnLight(Cmd({'L', 0x02, 0x18, 0xE6, 0x00}));
+      RunFor(bridge, &real, std::chrono::milliseconds(25));
+    }
+    auto trap = last_trap();
+    CHECK(trap && (*trap)[2] == 0xFF);  // full while it talks
+    for (int i = 0; i < 44; ++i) {  // 1.1 s of quiet: the voice's hold and fade, long before the steps' two seconds
+      bridge.OnVoice(false);
+      RunFor(bridge, &real, std::chrono::milliseconds(25));
+    }
+    CHECK(dark(last_trap()));
+    RunFor(bridge, &real, std::chrono::milliseconds(3000));  // the voice long gone
+    bridge.OnLight(Cmd({'L', 0x00, 0x00, 0x00, 0xCE}));  // a flash step alone (an Xbox 360 portal: no voice here)
+    RunFor(bridge, &real, std::chrono::milliseconds(1500));
+    trap = last_trap();
+    CHECK(trap && (*trap)[2] == 0xFF);  // still full after 1.5 s: the steps' own two seconds
+  }
+
+  // Core of Light #153 7 (2026-12-03, the player's Wii U clips): after the villain's last line the trap light stays on
+  // for kTrapFlash, then fades out instead of going off at once; a new line during the fade brings it back to full.
+  {
+    SoftwarePortal inner, emulated;
+    Habits real(&inner);
+    RealPortalBridge::Options options{dir, nullptr, nullptr};
+    options.trap_light_like_wiiu = [] { return true; };
+    RealPortalBridge bridge(&emulated, Timed(options));
+    const auto last_trap = [&real]() -> std::optional<Report> {
+      std::optional<Report> out;
+      for (const Report& r : real.sent) {
+        if (r[0] == 'L' && r[1] == 1) out = r;
+      }
+      return out;
+    };
+    bridge.OnLight(Cmd({'L', 0x01, 0xFF, 0xFF, 0xFF}));  // the trap is read
+    bridge.OnLight(Cmd({'L', 0x00, 0x00, 0x00, 0xCE}));  // a line
+    RunFor(bridge, &real, std::chrono::milliseconds(2300));  // 2 s on, then 0.3 s into the fade out
+    auto trap = last_trap();
+    CHECK(trap && (*trap)[2] > 0 && (*trap)[2] < 0xFF && (*trap)[2] == (*trap)[4]);  // half way down
+    bridge.OnLight(Cmd({'L', 0x02, 0x18, 0xE6, 0x00}));  // the next line during the fade
+    RunFor(bridge, &real, std::chrono::milliseconds(300));
+    trap = last_trap();
+    CHECK(trap && (*trap)[2] == 0xFF);  // full again
+    RunFor(bridge, &real, std::chrono::milliseconds(3000));  // a long pause: dark
+    trap = last_trap();
+    CHECK(trap && (*trap)[2] == 0 && (*trap)[3] == 0 && (*trap)[4] == 0);
+  }
+
+  // Core of Light #153 11 (2026-12-24, a player's video of a real Xbox 360): with the default setting the trap light is
+  // the game's own from its speaker on to its speaker off, dark otherwise, and the game's "audio LED modulation" (V)
+  // reaches a portal with a speaker.
+  {
+    // Everything sent since the last look, without the block reads: "V1" / "V0", "M1" / "M0", "T1" / "T0" (the trap
+    // light lit or dark), and a letter with its side for the other lights.
+    struct Rig {
+      SoftwarePortal inner, emulated;
+      Habits real{&inner};
+      bool wiiu = false, here = true;
+      std::unique_ptr<RealPortalBridge> bridge;
+      size_t seen = 0;
+      Rig() {
+        RealPortalBridge::Options options;
+        options.trap_light_like_wiiu = [this] { return wiiu; };
+        options.sound_on_portal = [this] { return here; };
+        bridge = std::make_unique<RealPortalBridge>(&emulated, Timed(options));
+      }
+      std::string Sent(int ms) {
+        RunFor(*bridge, &real, std::chrono::milliseconds(ms));
+        std::string out;
+        for (; seen < real.sent.size(); ++seen) {
+          const Report& r = real.sent[seen];
+          std::string one;
+          if (r[0] == 'V') one = r[2] ? "V1" : "V0";
+          if (r[0] == 'M') one = r[1] ? "M1" : "M0";
+          if (r[0] == 'C') one = "C";
+          if (r[0] == 'J' || r[0] == 'L') one = std::string(1, char(r[0])) + std::to_string(r[1]);
+          if (r[0] == 'L' && r[1] == 1) one = r[2] ? "T1" : "T0";
+          if (!one.empty()) out += (out.empty() ? "" : " ") + one;
+        }
+        return out;
+      }
+      void Speaker(bool on) { bridge->OnSpeakerSwitch(Cmd({'M', uint8_t(on)})); }
+      void Trap(uint8_t v) { bridge->OnLight(Cmd({'L', 0x01, v, v, v})); }
+    };
+    // As Trap Team does it: V once after the set-up, the trap light dark, at the first line M and then white.
+    const auto start = [](Rig& rig) {
+      rig.bridge->OnLightModulation(Cmd({'V', 0x00, 0x01, 0x3F}));
+      rig.Trap(0x00);
+      CHECK(rig.Sent(300) == "T0");  // no V before the portal says it has a speaker
+      rig.Speaker(true);
+      Wait(std::chrono::milliseconds(4));
+      rig.Trap(0xFF);
+    };
+    {
+      Rig rig;
+      start(rig);
+      CHECK(rig.Sent(100) == "T1 M1 V1 T1");  // the white again after V, as the game does it
+      CHECK(rig.real.sent[rig.seen - 1][2] == 0xFF);
+      const auto v = std::find_if(rig.real.sent.begin(), rig.real.sent.end(), [](const Report& r) { return r[0] == 'V'; });
+      CHECK(v != rig.real.sent.end() && *v == Cmd({'V', 0x00, 0x01, 0x3F}));  // as the game sent it
+      CHECK(rig.Sent(5000).empty());  // steady for the whole line
+      rig.Speaker(false);
+      CHECK(rig.Sent(20) == "M0 T0");  // dark right after the speaker off
+      CHECK(rig.Sent(3000).empty());   // and it stays dark while the trap sits there
+      // The next line: the game doesn't send its trap light again.
+      rig.Speaker(true);
+      CHECK(rig.Sent(20) == "T1 M1");  // the white ahead of the speaker on
+      rig.Speaker(false);
+      CHECK(rig.Sent(20) == "M0 T0");
+      // A line in pieces, as in the player's log: on and off with gaps of 0.15 to 2 s, the side lights fading along.
+      for (const int gap : {150, 100, 2000, 500}) {
+        rig.Speaker(true);
+        rig.bridge->OnLight(Cmd({'L', 0x00, uint8_t(gap % 251), 0x00, 0x01}));
+        CHECK(rig.Sent(400) == "T1 M1 L0");
+        rig.Speaker(false);
+        CHECK(rig.Sent(gap) == "M0 T0");
+      }
+      // The trap taken out in the middle of a line: dark at once; the speaker goes off without another light.
+      rig.Speaker(true);
+      CHECK(rig.Sent(200) == "T1 M1");
+      rig.Trap(0x00);
+      CHECK(rig.Sent(20) == "T0");
+      rig.Speaker(false);
+      CHECK(rig.Sent(300) == "M0");
+      // Kaos talks with no trap in: no light.
+      rig.Speaker(true);
+      CHECK(rig.Sent(1000) == "M1");
+      rig.Speaker(false);
+      CHECK(rig.Sent(300) == "M0");
+      // A trap put in while nobody talks: dark (the game's white alone doesn't light it).
+      rig.Trap(0xFF);
+      CHECK(rig.Sent(1000) == "T0");
+      // The portal plugged in anew in the middle of a line: everything again.
+      rig.Speaker(true);
+      CHECK(rig.Sent(200) == "T1 M1");
+      rig.bridge->Step(nullptr);
+      CHECK(rig.Sent(1000).find("M1 V1 T1") != std::string::npos);
+    }
+    // A toy being read whole doesn't hold the light up.
+    {
+      Rig rig;
+      start(rig);
+      rig.Sent(300);
+      rig.Speaker(false);
+      rig.Sent(300);
+      rig.inner.PlaceFigure(0, chop);
+      RunFor(*rig.bridge, &rig.real, std::chrono::milliseconds(3));
+      rig.Speaker(true);
+      CHECK(rig.Sent(5) == "T1 M1");
+    }
+    // The game's sound on the PC (portal_audio = pc): the portal can't light the trap by it, so its modulation is off
+    // and the switch alone does it. The sound going to the portal after all: on.
+    {
+      Rig rig;
+      rig.here = false;
+      start(rig);
+      CHECK(rig.Sent(300) == "T1 M1 V0 T1");
+      rig.Speaker(false);
+      CHECK(rig.Sent(300) == "M0 T0");
+      rig.here = true;
+      CHECK(rig.Sent(300) == "V1 T0");
+    }
+    // The setting changed while the game runs. wiiu: modulation off, the bridge's own fades, the speaker switch lights
+    // nothing; back in the middle of a line: white and the modulation again.
+    {
+      Rig rig;
+      start(rig);
+      rig.Sent(300);
+      rig.wiiu = true;
+      CHECK(rig.Sent(300) == "V0 T0");
+      rig.Speaker(false);
+      CHECK(rig.Sent(300) == "M0");
+      rig.Speaker(true);
+      CHECK(rig.Sent(300) == "M1");
+      rig.bridge->OnVoice(true);
+      CHECK(rig.Sent(1500).find("T1") == 0);  // the voice does, and it fades out again
+      CHECK(rig.real.sent.back()[0] == 'L' && rig.real.sent.back()[2] == 0);
+      rig.wiiu = false;
+      CHECK(rig.Sent(300) == "V1 T1");
+      rig.Speaker(false);
+      CHECK(rig.Sent(300) == "M0 T0");
+    }
+    // A game with its modulation off gets its trap light as it sends it, and so does one that never uses the speaker.
+    {
+      Rig rig;
+      rig.bridge->OnLightModulation(Cmd({'V', 0x00, 0x00, 0x3F}));
+      rig.Trap(0xFF);
+      CHECK(rig.Sent(300) == "T1");
+      Rig silent;
+      silent.Trap(0xFF);
+      CHECK(silent.Sent(300) == "T1");
+    }
+    // A portal that doesn't answer the speaker switch (no speaker): never a V; the light still follows the game's switch.
+    {
+      class NoSwitch final : public PortalDevice {
+       public:
+        explicit NoSwitch(PortalDevice* inner) : inner_(inner) {}
+        void Write(const Report& report) override {
+          if (report[0] != 'M') inner_->Write(report);
+        }
+        Report Read() override { return inner_->Read(); }
+
+       private:
+        PortalDevice* inner_;
+      };
+      Rig rig;
+      NoSwitch real(&rig.real);
+      const auto run = [&](int ms) {
+        RunFor(*rig.bridge, &real, std::chrono::milliseconds(ms));
+        std::string out;
+        for (; rig.seen < rig.real.sent.size(); ++rig.seen) {
+          const Report& r = rig.real.sent[rig.seen];
+          CHECK(r[0] != 'V');
+          if (r[0] == 'L' && r[1] == 1) out += r[2] ? "1" : "0";
+        }
+        return out;
+      };
+      rig.bridge->OnLightModulation(Cmd({'V', 0x00, 0x01, 0x3F}));
+      rig.Speaker(true);
+      rig.Trap(0xFF);
+      CHECK(run(1000) == "1");
+      rig.Speaker(false);
+      CHECK(run(1000) == "0");
+    }
+    // The ring goes dark for a line with one C: a side's fade still waiting for its turn doesn't light it again. After
+    // the line the newest command per side counts, whichever of the two it is.
+    {
+      Rig rig;
+      start(rig);
+      rig.Sent(1000);
+      rig.bridge->OnLight(Cmd({'J', 0x00, 0xFF, 0x00, 0x00, 0xF4, 0x01}));
+      rig.bridge->OnLight(Cmd({'J', 0x02, 0x00, 0x00, 0xFF, 0xF4, 0x01}));
+      rig.bridge->OnLight(Cmd({'C', 0x00, 0x00, 0x00}));
+      CHECK(rig.Sent(1000) == "C");
+      rig.bridge->OnLight(Cmd({'L', 0x00, 0x80, 0x00, 0x00}));
+      rig.bridge->OnLight(Cmd({'J', 0x00, 0xFF, 0x00, 0x00, 0xF4, 0x01}));
+      CHECK(rig.Sent(1000) == "J0");
+    }
   }
 
   // #62 4: a toy whose backup file is already on the emulated portal through the menu is left out,
@@ -405,7 +951,7 @@ int main() {
     std::vector<std::string> left_out;
     RealPortalBridge::Options options{dir, nullptr, nullptr};
     options.on_backup_in_use = [&](const std::string& name) { left_out.push_back(name); };
-    RealPortalBridge bridge(&emulated, options);
+    RealPortalBridge bridge(&emulated, Timed(options));
     FigureData played = chop;
     played[8 * kBlockSize] ^= 0x55;
     const std::filesystem::path backup = dir / "Chop Chop 44332211.dump";
@@ -429,7 +975,7 @@ int main() {
     Habits real(&inner);
     RealPortalBridge::Options options{dir, nullptr, nullptr};
     options.read_retry_pause = std::chrono::milliseconds(5);
-    RealPortalBridge bridge(&emulated, options);
+    RealPortalBridge bridge(&emulated, Timed(options));
     inner.PlaceFigure(0, chop);
     real.refuse_reads = 6;  // more than the old three tries, fewer than twelve
     RunFor(bridge, &real, std::chrono::milliseconds(500));
@@ -439,25 +985,25 @@ int main() {
 
   // A write the real portal refuses a few times in a row is sent again after a pause until it is
   // taken (the owner's test 2026-11-12: three quick tries were used up within a moment); one it
-  // never takes is given up with a log line, and the writes behind it still go out.
+  // never takes is given up with a log line, and nothing behind it goes out.
   {
     SoftwarePortal inner, emulated;
     Habits real(&inner);
     std::vector<std::string> lines;
     RealPortalBridge::Options options{dir, [&](const std::string& l) { lines.push_back(l); }, nullptr};
-    options.write_retry_pause = std::chrono::milliseconds(5);
-    RealPortalBridge bridge(&emulated, options);
+    options.save.pause = std::chrono::milliseconds(5);
+    RealPortalBridge bridge(&emulated, Timed(options));
     inner.PlaceFigure(0, chop);
     RunFor(bridge, &real, std::chrono::milliseconds(300));
     const int copy = FirstFigure(emulated);
     CHECK(copy == kMaxFigures - 1);
-    emulated.SetWriteCallback([&](int slot, const FigureData& data,
+    emulated.SetWriteCallback([&](int slot, const WrittenFigure& data,
                                   const std::optional<std::filesystem::path>&) {
       bridge.OnEmulatedWrite(slot, data);
     });
-    real.refuse_writes = 4;  // more than the old three tries, fewer than six
+    real.refuse_writes = 4;  // more than the old three tries, and the fifth is the last
     GameWrite(emulated, copy, 8, 0xA1);
-    RunFor(bridge, &real, std::chrono::milliseconds(300));
+    RunFor(bridge, &real, kSaved);
     CHECK(real.refuse_writes == 0);
     auto on_real = inner.Figure(0);
     CHECK(on_real && BlockIs(*on_real, 8, 0xA1));
@@ -469,32 +1015,32 @@ int main() {
     real.refuse_write_block = 9;  // never taken
     GameWrite(emulated, copy, 9, 0xB2);
     GameWrite(emulated, copy, 10, 0xC3);
-    RunFor(bridge, &real, std::chrono::milliseconds(300));
+    RunFor(bridge, &real, kSaved);
     CHECK(std::any_of(lines.begin(), lines.end(), [](const std::string& l) {
-      return l.find("refused block 9") != std::string::npos;
+      return l.find("block 9 of Chop Chop could not be written and read back") != std::string::npos;
     }));
     CHECK(std::count_if(real.sent.begin(), real.sent.end(),
-                        [](const Report& r) { return r[0] == 'W' && r[2] == 9; }) == 6);
+                        [](const Report& r) { return r[0] == 'W' && r[2] == 9; }) == 5);
     on_real = inner.Figure(0);
     CHECK(on_real && !BlockIs(*on_real, 9, 0xB2));
-    CHECK(on_real && BlockIs(*on_real, 10, 0xC3));  // the write behind it still went out
+    CHECK(on_real && !BlockIs(*on_real, 10, 0xC3));  // nothing more of a save with a hole in it
   }
 
-  // A refused write waits out the whole pause before it goes out again, and a newer version of its
-  // block the game writes meanwhile takes its place: the stale bytes don't go out again.
+  // A refused write waits out the whole pause before it goes out again; a newer version of its block the game writes
+  // meanwhile gets there too.
   {
     const std::filesystem::path sub = dir / "retry_pause";
     std::filesystem::create_directories(sub);
     SoftwarePortal inner, emulated;
     Habits real(&inner);
     RealPortalBridge::Options options{sub, nullptr, nullptr};
-    options.write_retry_pause = std::chrono::milliseconds(150);
-    RealPortalBridge bridge(&emulated, options);
+    options.save.pause = std::chrono::milliseconds(150);
+    RealPortalBridge bridge(&emulated, Timed(options));
     inner.PlaceFigure(0, chop);
     RunFor(bridge, &real, std::chrono::milliseconds(300));
     const int copy = FirstFigure(emulated);
     CHECK(copy == kMaxFigures - 1);
-    emulated.SetWriteCallback([&](int slot, const FigureData& data,
+    emulated.SetWriteCallback([&](int slot, const WrittenFigure& data,
                                   const std::optional<std::filesystem::path>&) {
       bridge.OnEmulatedWrite(slot, data);
     });
@@ -504,12 +1050,14 @@ int main() {
     };
     real.refuse_writes = 1;
     GameWrite(emulated, copy, 8, 0xA1);
-    RunFor(bridge, &real, std::chrono::milliseconds(50));
+    RunFor(bridge, &real, std::chrono::milliseconds(550));
     CHECK(real.refuse_writes == 0);
     CHECK(writes_of(8) == 1);  // refused, and not sent again within the pause
     GameWrite(emulated, copy, 8, 0xD4);
-    RunFor(bridge, &real, std::chrono::milliseconds(400));
-    CHECK(writes_of(8) == 2);  // the refused one, then the newer version (not the stale one again)
+    RunFor(bridge, &real, std::chrono::milliseconds(80));
+    CHECK(writes_of(8) == 1);  // still within the pause
+    RunFor(bridge, &real, kSaved);
+    CHECK(writes_of(8) == 3);  // the refused one again, then the newer version
     const auto on_real = inner.Figure(0);
     CHECK(on_real && BlockIs(*on_real, 8, 0xD4));
   }
@@ -522,8 +1070,8 @@ int main() {
     SoftwarePortal inner, emulated;
     Habits real(&inner);
     RealPortalBridge::Options options{sub, nullptr, nullptr};
-    options.write_retry_pause = std::chrono::milliseconds(150);
-    RealPortalBridge bridge(&emulated, options);
+    options.save.pause = std::chrono::milliseconds(150);
+    RealPortalBridge bridge(&emulated, Timed(options));
     const FigureData second = CreateBlankFigure(14, 0, {0x05, 0x06, 0x07, 0x08});
     inner.PlaceFigure(0, chop);
     inner.PlaceFigure(1, second);
@@ -536,7 +1084,7 @@ int main() {
       if (RealPortalBridge::UidOf(*figure) == RealPortalBridge::UidOf(second)) copy_second = slot;
     }
     CHECK(copy_chop >= 0 && copy_second >= 0);
-    emulated.SetWriteCallback([&](int slot, const FigureData& data,
+    emulated.SetWriteCallback([&](int slot, const WrittenFigure& data,
                                   const std::optional<std::filesystem::path>&) {
       bridge.OnEmulatedWrite(slot, data);
     });
@@ -544,7 +1092,7 @@ int main() {
     real.refuse_write_slot = 0;  // only the toy in real slot 0
     GameWrite(emulated, copy_chop, 9, 0xB2);
     GameWrite(emulated, copy_second, 10, 0xC3);
-    RunFor(bridge, &real, std::chrono::milliseconds(60));  // shorter than one pause
+    RunFor(bridge, &real, std::chrono::milliseconds(560));  // shorter than one pause after the first try
     const auto second_on_real = inner.Figure(1);
     CHECK(second_on_real && BlockIs(*second_on_real, 10, 0xC3));
     const auto chop_on_real = inner.Figure(0);
@@ -558,7 +1106,7 @@ int main() {
     std::vector<std::string> lines;
     RealPortalBridge::Options options{dir, [&](const std::string& l) { lines.push_back(l); }, nullptr};
     options.read_retry_pause = std::chrono::milliseconds(1);
-    RealPortalBridge bridge(&emulated, options);
+    RealPortalBridge bridge(&emulated, Timed(options));
     inner.PlaceFigure(0, chop);
     real.refuse_reads = 1000;
     RunFor(bridge, &real, std::chrono::milliseconds(300));
@@ -584,7 +1132,7 @@ int main() {
     inner.SetAudioSink(&sink);
     Habits real(&inner);
     std::vector<std::string> lines;
-    RealPortalBridge bridge(&emulated, {dir, [&](const std::string& l) { lines.push_back(l); }, nullptr});
+    RealPortalBridge bridge(&emulated, Timed({dir, [&](const std::string& l) { lines.push_back(l); }, nullptr}));
     CHECK(!bridge.RealHasSpeaker());
     bridge.OnSpeakerSwitch(Cmd({'M', 0x01}));
     Run(bridge, &real);
@@ -603,12 +1151,77 @@ int main() {
   // Any answer counts, whatever its last two bytes (Core of Light #137): no audio sink answers 4D xx 00 19.
   {
     SoftwarePortal real, emulated;
-    RealPortalBridge bridge(&emulated, {dir, nullptr, nullptr});
+    RealPortalBridge bridge(&emulated, Timed({dir, nullptr, nullptr}));
     bridge.OnSpeakerSwitch(Cmd({'M', 0x01}));
     real.PlaceFigure(0, chop);
     Run(bridge, &real);
     CHECK(bridge.RealHasSpeaker());
     CHECK(FirstFigure(emulated) == kMaxFigures - 1);  // figures still come through
+  }
+  // The game's switch while a figure is being read goes out before that figure's remaining blocks, not after
+  // them (Core of Light #153, 2026-12-15: two figures read whole over the HID driver took 15 to 20 s, and the
+  // game's first villain line played on the PC meanwhile).
+  {
+    struct NullSink final : PortalAudioSink {
+      void Submit(std::span<const int16_t>) override {}
+    } sink;
+    SoftwarePortal inner, emulated;
+    inner.SetAudioSink(&sink);
+    inner.PlaceFigure(0, chop);
+    Habits real(&inner);
+    RealPortalBridge bridge(&emulated, Timed({dir, nullptr, nullptr}));
+    const auto reads = [&](auto from) {
+      return std::count_if(from, real.sent.end(), [](const Report& r) { return r[0] == 'Q'; });
+    };
+    Run(bridge, &real, 20);
+    CHECK(reads(real.sent.begin()) > 0);  // the figure is being read
+    bridge.OnSpeakerSwitch(Cmd({'M', 0x01}));
+    Run(bridge, &real);
+    CHECK(bridge.RealHasSpeaker());
+    const auto m = std::find_if(real.sent.begin(), real.sent.end(), [](const Report& r) { return r[0] == 'M'; });
+    CHECK(m != real.sent.end());
+    CHECK(reads(m) > 0);  // blocks were read after the switch went out
+    CHECK(FirstFigure(emulated) == kMaxFigures - 1);
+  }
+  // A first answer that goes missing, while nothing is known yet, gets one more try (review 2026-12-15): the switch
+  // goes out between the reads now, when a busy Trap Team portal misses most.
+  {
+    class MissesFirstSwitch final : public PortalDevice {
+     public:
+      explicit MissesFirstSwitch(SoftwarePortal* inner) : inner_(inner) {}
+      void Write(const Report& report) override {
+        if (report[0] == 'M' && !missed_) {
+          missed_ = true;
+          return;
+        }
+        inner_->Write(report);
+      }
+      Report Read() override { return inner_->Read(); }
+
+     private:
+      SoftwarePortal* inner_;
+      bool missed_ = false;
+    };
+    SoftwarePortal inner, emulated;
+    MissesFirstSwitch real(&inner);
+    RealPortalBridge bridge(&emulated, Timed({dir, nullptr, nullptr}));
+    bridge.OnSpeakerSwitch(Cmd({'M', 0x01}));
+    RunFor(bridge, &real, std::chrono::milliseconds(1000));
+    CHECK(bridge.RealHasSpeaker());
+  }
+  // The game sending the switch again and again doesn't keep a figure's reads back: at most one switch goes ahead
+  // between two reads (review 2026-12-15).
+  {
+    SoftwarePortal inner, emulated;
+    Habits real(&inner);
+    RealPortalBridge bridge(&emulated, Timed({dir, nullptr, nullptr}));
+    inner.PlaceFigure(0, chop);
+    for (int i = 0; i < 1000; ++i) {
+      bridge.OnSpeakerSwitch(Cmd({'M', 0x01}));
+      bridge.Step(&real);
+    }
+    CHECK(bridge.RealHasSpeaker());
+    CHECK(emulated.Figure(kMaxFigures - 1) == chop);
   }
   // A portal that doesn't answer M at all (one from before Trap Team): no speaker after the wait, and
   // a figure on it is still read.
@@ -626,12 +1239,108 @@ int main() {
     };
     SoftwarePortal inner, emulated;
     NoSpeakerCommand real(&inner);
-    RealPortalBridge bridge(&emulated, {dir, nullptr, nullptr});
+    RealPortalBridge bridge(&emulated, Timed({dir, nullptr, nullptr}));
     bridge.OnSpeakerSwitch(Cmd({'M', 0x01}));
     inner.PlaceFigure(0, chop);
     RunFor(bridge, &real, std::chrono::milliseconds(600));
     CHECK(!bridge.RealHasSpeaker());
     CHECK(FirstFigure(emulated) == kMaxFigures - 1);
+    // Once it has answered nothing, the game's next switch waits until a figure put on is read whole: unanswered,
+    // it would hold up that figure for kReplyTimeout.
+    SoftwarePortal inner2, emulated2;
+    NoSpeakerCommand real2(&inner2);
+    std::vector<char> sent;
+    class Recorder final : public PortalDevice {
+     public:
+      Recorder(PortalDevice* inner, std::vector<char>* sent) : inner_(inner), sent_(sent) {}
+      void Write(const Report& report) override {
+        sent_->push_back(char(report[0]));
+        inner_->Write(report);
+      }
+      Report Read() override { return inner_->Read(); }
+
+     private:
+      PortalDevice* inner_;
+      std::vector<char>* sent_;
+    } recorder(&real2, &sent);
+    RealPortalBridge bridge2(&emulated2, Timed({dir, nullptr, nullptr}));
+    bridge2.OnSpeakerSwitch(Cmd({'M', 0x01}));
+    RunFor(bridge2, &recorder, std::chrono::milliseconds(1500));  // two unanswered switches: no speaker
+    CHECK(std::count(sent.begin(), sent.end(), 'M') == 2);
+    CHECK(!bridge2.RealHasSpeaker());
+    sent.clear();
+    inner2.PlaceFigure(0, chop);
+    Run(bridge2, &recorder, 20);
+    CHECK(std::count(sent.begin(), sent.end(), 'Q') > 0);  // the figure is being read
+    const size_t before = sent.size();
+    bridge2.OnSpeakerSwitch(Cmd({'M', 0x01}));
+    Run(bridge2, &recorder);
+    CHECK(FirstFigure(emulated2) == kMaxFigures - 1);
+    const auto m = std::find(sent.begin() + before, sent.end(), 'M');
+    CHECK(m != sent.end());
+    CHECK(std::find(m, sent.end(), 'Q') == sent.end());  // no block read after it: it went out last
+  }
+  // One that answered before keeps its speaker when a later answer goes missing (Core of Light #153, 2026-12-05: a
+  // busy Trap Team portal misses one now and then; each miss sent the game's speaker sound to the PC), and the switch
+  // goes out again (the switch itself may be what got lost).
+  {
+    class MissesSecondSwitch final : public PortalDevice {
+     public:
+      explicit MissesSecondSwitch(SoftwarePortal* inner) : inner_(inner) {}
+      void Write(const Report& report) override {
+        if (report[0] == 'M' && ++switches_ == 2) return;
+        inner_->Write(report);
+      }
+      Report Read() override { return inner_->Read(); }
+      int switches() const { return switches_; }
+
+     private:
+      SoftwarePortal* inner_;
+      int switches_ = 0;
+    };
+    SoftwarePortal inner, emulated;
+    MissesSecondSwitch real(&inner);
+    std::vector<std::string> lines;
+    RealPortalBridge bridge(&emulated, Timed({dir, [&](const std::string& l) { lines.push_back(l); }, nullptr}));
+    bridge.OnSpeakerSwitch(Cmd({'M', 0x01}));
+    Run(bridge, &real);
+    CHECK(bridge.RealHasSpeaker());
+    bridge.OnSpeakerSwitch(Cmd({'M', 0x00}));
+    RunFor(bridge, &real, std::chrono::milliseconds(600));
+    CHECK(bridge.RealHasSpeaker());
+    CHECK(std::any_of(lines.begin(), lines.end(), [](const std::string& l) {
+      return l.find("missed an answer to the speaker switch") != std::string::npos;
+    }));
+    CHECK(real.switches() == 3);  // the first, the lost one, and the lost one again
+    // The next switch is answered again.
+    bridge.OnSpeakerSwitch(Cmd({'M', 0x01}));
+    Run(bridge, &real);
+    CHECK(bridge.RealHasSpeaker());
+  }
+  // One that answered once and then never again: no speaker after three misses in a row.
+  {
+    class AnswersFirstSwitchOnly final : public PortalDevice {
+     public:
+      explicit AnswersFirstSwitchOnly(SoftwarePortal* inner) : inner_(inner) {}
+      void Write(const Report& report) override {
+        if (report[0] == 'M' && ++switches_ > 1) return;
+        inner_->Write(report);
+      }
+      Report Read() override { return inner_->Read(); }
+
+     private:
+      SoftwarePortal* inner_;
+      int switches_ = 0;
+    };
+    SoftwarePortal inner, emulated;
+    AnswersFirstSwitchOnly real(&inner);
+    RealPortalBridge bridge(&emulated, Timed({dir, nullptr, nullptr}));
+    bridge.OnSpeakerSwitch(Cmd({'M', 0x01}));
+    Run(bridge, &real);
+    CHECK(bridge.RealHasSpeaker());
+    bridge.OnSpeakerSwitch(Cmd({'M', 0x00}));
+    RunFor(bridge, &real, std::chrono::milliseconds(1500));
+    CHECK(!bridge.RealHasSpeaker());
   }
   // An Xbox 360 Trap Team portal has a speaker, though its answer has no audio version.
   {
@@ -657,7 +1366,7 @@ int main() {
       SoftwarePortal inner, emulated;  // no audio sink: 4D xx 00 19
       Xbox360Speaker real(&inner, true);
       std::vector<std::string> lines;
-      RealPortalBridge bridge(&emulated, {dir, [&](const std::string& l) { lines.push_back(l); }, nullptr});
+      RealPortalBridge bridge(&emulated, Timed({dir, [&](const std::string& l) { lines.push_back(l); }, nullptr}));
       bridge.OnSpeakerSwitch(Cmd({'M', 0x01}));
       Run(bridge, &real);
       CHECK(bridge.RealHasSpeaker());
@@ -670,7 +1379,7 @@ int main() {
       SoftwarePortal inner, emulated;
       Xbox360Speaker real(&inner, false);
       std::vector<std::string> lines;
-      RealPortalBridge bridge(&emulated, {dir, [&](const std::string& l) { lines.push_back(l); }, nullptr});
+      RealPortalBridge bridge(&emulated, Timed({dir, [&](const std::string& l) { lines.push_back(l); }, nullptr}));
       bridge.OnSpeakerSwitch(Cmd({'M', 0x01}));
       Run(bridge, &real);
       CHECK(bridge.RealHasSpeaker());
@@ -702,7 +1411,7 @@ int main() {
   {
     SoftwarePortal inner, emulated;
     Habits real(&inner);
-    RealPortalBridge bridge(&emulated, {dir, nullptr, nullptr});
+    RealPortalBridge bridge(&emulated, Timed({dir, nullptr, nullptr}));
     FigureData marked = chop;  // every data block its own number, to see which one came where
     for (size_t b = 2; b < kBlockCount; ++b) {
       if (b % 4 != 3) std::fill_n(marked.begin() + b * kBlockSize, kBlockSize, uint8_t(b));
@@ -732,9 +1441,9 @@ int main() {
   {
     SoftwarePortal inner, emulated;
     Habits real(&inner);
-    RealPortalBridge bridge(&emulated, {dir, nullptr, nullptr});
+    RealPortalBridge bridge(&emulated, Timed({dir, nullptr, nullptr}));
     std::vector<bool> saved_with_source;
-    emulated.SetWriteCallback([&](int slot, const FigureData& data,
+    emulated.SetWriteCallback([&](int slot, const WrittenFigure& data,
                                   const std::optional<std::filesystem::path>& source) {
       saved_with_source.push_back(source.has_value());
       bridge.OnEmulatedWrite(slot, data);
@@ -743,7 +1452,7 @@ int main() {
     const int copy = place_early(bridge, &real, emulated);
     REQUIRE_OR_RETURN(copy >= 0 && emulated.IsLoading(copy));
     GameWrite(emulated, copy, 50, 0x77);
-    Run(bridge, &real);
+    RunFor(bridge, &real, kSaved);
     CHECK(saved_with_source.size() == 1 && !saved_with_source[0]);
     CHECK(emulated.Figure(copy) && BlockIs(*emulated.Figure(copy), 50, 0x77));
     CHECK(inner.Figure(0) && BlockIs(*inner.Figure(0), 50, 0x77));
@@ -755,12 +1464,165 @@ int main() {
     CHECK(saved_with_source.size() == 2 && saved_with_source[1]);
   }
 
+  // A block of the toy comes in between the game's write and its callback (the bridge has a thread of its own): the game's
+  // figure from before still has zeros there, and they stay off the toy. The bridge's steps run inside the callback here.
+  {
+    SoftwarePortal inner, emulated;
+    Habits real(&inner);
+    RealPortalBridge bridge(&emulated, Timed({dir, nullptr, nullptr}));
+    FigureData toy = chop;
+    for (size_t b = 2; b < kBlockCount; ++b) {
+      if (b % 4 != 3) std::fill_n(toy.begin() + b * kBlockSize, kBlockSize, uint8_t(b));
+    }
+    int steps = 0;
+    emulated.SetWriteCallback([&](int slot, const auto& data, const std::optional<std::filesystem::path>&) {
+      for (int i = 0; i < steps; ++i) bridge.Step(&real);
+      bridge.OnEmulatedWrite(slot, data);
+    });
+    inner.PlaceFigure(0, toy);
+    const int copy = place_early(bridge, &real, emulated);
+    REQUIRE_OR_RETURN(copy >= 0 && emulated.IsLoading(copy));
+    const size_t before = reads(real).size();
+    steps = 6;
+    GameWrite(emulated, copy, 50, 0x77);
+    CHECK(reads(real).size() >= before + 2);  // blocks came in meanwhile
+    RunFor(bridge, &real, kSaved);
+    std::fill_n(toy.begin() + 50 * kBlockSize, kBlockSize, uint8_t(0x77));
+    CHECK(inner.Figure(0) == toy);
+    CHECK(emulated.Figure(copy) == toy);
+    CHECK(LoadFigureFile(chop_backup) == toy);
+    CHECK(std::count_if(real.sent.begin(), real.sent.end(), [](const Report& r) { return r[0] == 'W'; }) == 1);
+  }
+
+  // Nothing goes onto a toy before it is read whole, and then the copy as it is on the game's portal, here after a figure
+  // that wrongly claims to know every block: what it brought for one that hasn't come from the toy yet, and what it changed
+  // though the game didn't write it, stay off the toy.
+  {
+    SoftwarePortal inner, emulated;
+    Habits real(&inner);
+    RealPortalBridge bridge(&emulated, Timed({dir, nullptr, nullptr}));
+    inner.PlaceFigure(0, chop);
+    const int copy = place_early(bridge, &real, emulated);
+    REQUIRE_OR_RETURN(copy >= 0 && emulated.IsLoading(copy));
+    WrittenFigure wrong{*emulated.Figure(copy), std::bitset<kBlockCount>{}.set()};
+    std::fill_n(wrong.begin() + 60 * kBlockSize, kBlockSize, uint8_t(0xEE));
+    std::fill_n(wrong.begin() + 4 * kBlockSize, kBlockSize, uint8_t(0xEE));
+    bridge.OnEmulatedWrite(copy, wrong);
+    RunFor(bridge, &real, kSaved);
+    CHECK(inner.Figure(0) == chop);
+    CHECK(emulated.Figure(copy) == chop);
+    CHECK(std::none_of(real.sent.begin(), real.sent.end(), [](const Report& r) { return r[0] == 'W'; }));
+  }
+
+  // The game writes a block in the moment the toy's own one comes in: the game's stays, also in the backup file of a toy
+  // lifted before the write is on it.
+  {
+    SoftwarePortal inner;
+    WritesBehind emulated;
+    emulated.block = 20;
+    Habits real(&inner);
+    RealPortalBridge bridge(&emulated, Timed({dir, nullptr, nullptr}));
+    emulated.SetWriteCallback([&](int slot, const WrittenFigure& data, const std::optional<std::filesystem::path>&) {
+      bridge.OnEmulatedWrite(slot, data);
+    });
+    CHECK(SaveFigureFileAtomic(chop_backup, chop));
+    inner.PlaceFigure(0, chop);
+    const int copy = place_early(bridge, &real, emulated);
+    REQUIRE_OR_RETURN(copy >= 0 && emulated.IsLoading(copy));
+    real.refuse_writes = 1000;
+    for (int i = 0; i < 400 && !(emulated.Figure(copy) && BlockIs(*emulated.Figure(copy), 20, 0x77)); ++i) bridge.Step(&real);
+    CHECK(emulated.IsLoading(copy));
+    inner.RemoveFigure(0);
+    Run(bridge, &real, 20);
+    CHECK(!emulated.HasFigure(copy));
+    const auto backup = LoadFigureFile(chop_backup);
+    CHECK(backup && BlockIs(*backup, 20, 0x77));
+  }
+
+  // The game writes zeros to a block that hasn't come from the toy yet (a reset): a change like any other, though the copy
+  // had zeros there anyway.
+  {
+    SoftwarePortal inner, emulated;
+    Habits real(&inner);
+    RealPortalBridge bridge(&emulated, Timed({dir, nullptr, nullptr}));
+    emulated.SetWriteCallback([&](int slot, const WrittenFigure& data, const std::optional<std::filesystem::path>&) {
+      bridge.OnEmulatedWrite(slot, data);
+    });
+    FigureData toy = chop;
+    std::fill_n(toy.begin() + 50 * kBlockSize, kBlockSize, uint8_t(0x32));
+    inner.PlaceFigure(0, toy);
+    const int copy = place_early(bridge, &real, emulated);
+    REQUIRE_OR_RETURN(copy >= 0 && emulated.IsLoading(copy));
+    GameWrite(emulated, copy, 50, 0);
+    RunFor(bridge, &real, kSaved);
+    std::fill_n(toy.begin() + 50 * kBlockSize, kBlockSize, uint8_t(0));
+    CHECK(inner.Figure(0) == toy);
+    CHECK(emulated.Figure(copy) == toy);
+    CHECK(LoadFigureFile(chop_backup) == toy);
+    CHECK(std::count_if(real.sent.begin(), real.sent.end(), [](const Report& r) { return r[0] == 'W'; }) == 1);
+  }
+
+  // Another figure gets into the copy's slot just as the toy was read whole: none of its data goes onto the toy or into the
+  // toy's backup file.
+  {
+    SoftwarePortal inner;
+    SwapsBehind emulated;
+    emulated.other = CreateBlankFigure(31, 0, {0x55, 0x66, 0x77, 0x88});
+    std::fill_n(emulated.other.begin() + 9 * kBlockSize, kBlockSize, uint8_t(0x5E));
+    Habits real(&inner);
+    RealPortalBridge bridge(&emulated, Timed({dir, nullptr, nullptr}));
+    inner.PlaceFigure(0, chop);
+    RunFor(bridge, &real, kSaved * 6);
+    CHECK(inner.Figure(0) == chop);
+    CHECK(std::none_of(real.sent.begin(), real.sent.end(), [](const Report& r) { return r[0] == 'W'; }));
+    CHECK(LoadFigureFile(chop_backup) == chop);
+  }
+
+  // Given up or lifted while its copy loads, with a write of the game not yet on it: that goes into its backup file, if the
+  // file is the toy as far as it was read. Another file stays as it is, and none is made of a toy known only in part.
+  for (const bool lifted : {false, true}) {
+    for (const int file_is : {0, 1, 2}) {  // the toy's, another state, not there
+      SoftwarePortal inner, emulated;
+      Habits real(&inner);
+      RealPortalBridge bridge(&emulated, Timed({dir, nullptr, nullptr}));
+      emulated.SetWriteCallback([&](int slot, const WrittenFigure& data, const std::optional<std::filesystem::path>&) {
+        bridge.OnEmulatedWrite(slot, data);
+      });
+      FigureData other = chop;
+      other[5 * kBlockSize] ^= 0xFF;
+      std::filesystem::remove(chop_backup);
+      if (file_is < 2) CHECK(SaveFigureFileAtomic(chop_backup, file_is == 0 ? chop : other));
+      const auto files = [&] {
+        return std::distance(std::filesystem::directory_iterator(dir), std::filesystem::directory_iterator());
+      };
+      const auto files_before = files();
+      inner.PlaceFigure(0, chop);
+      const int copy = place_early(bridge, &real, emulated);
+      REQUIRE_OR_RETURN(copy >= 0 && emulated.IsLoading(copy));
+      real.refuse_reads = real.refuse_writes = 1000;
+      GameWrite(emulated, copy, 50, 0x77);
+      if (lifted) {
+        inner.RemoveFigure(0);
+        Run(bridge, &real, 20);
+      } else {
+        RunFor(bridge, &real, std::chrono::milliseconds(4000));
+      }
+      CHECK(!emulated.HasFigure(copy));
+      FigureData after = chop;
+      std::fill_n(after.begin() + 50 * kBlockSize, kBlockSize, uint8_t(0x77));
+      if (file_is == 0) CHECK(LoadFigureFile(chop_backup) == after);
+      if (file_is == 1) CHECK(LoadFigureFile(chop_backup) == other);
+      if (file_is == 2) CHECK(!std::filesystem::exists(chop_backup));
+      CHECK(files() == files_before);
+    }
+  }
+
   // Lifted off while its copy loads: the copy goes, and the game's waiting read is answered as one
   // that found no figure.
   {
     SoftwarePortal inner, emulated;
     Habits real(&inner);
-    RealPortalBridge bridge(&emulated, {dir, nullptr, nullptr});
+    RealPortalBridge bridge(&emulated, Timed({dir, nullptr, nullptr}));
     inner.PlaceFigure(0, chop);
     const int copy = place_early(bridge, &real, emulated);
     REQUIRE_OR_RETURN(copy >= 0);
@@ -781,7 +1643,7 @@ int main() {
     std::vector<std::string> lines;
     RealPortalBridge::Options options{dir, [&](const std::string& l) { lines.push_back(l); }, nullptr};
     options.read_retry_pause = std::chrono::milliseconds(1);
-    RealPortalBridge bridge(&emulated, options);
+    RealPortalBridge bridge(&emulated, Timed(options));
     inner.PlaceFigure(0, chop);
     const int copy = place_early(bridge, &real, emulated);
     REQUIRE_OR_RETURN(copy >= 0);
@@ -792,6 +1654,77 @@ int main() {
     CHECK(std::any_of(lines.begin(), lines.end(), [](const std::string& l) {
       return l.find("could not read the figure in real slot 0") != std::string::npos;
     }));
+  }
+
+  // A Spyro's Adventure chase toy (Core of Light #219) holds its base's data and comes in under the base's name; its
+  // copy renamed to the chase name with the same uid (any case) is the one used from then on.
+  {
+    const FigureData spyro = CreateBlankFigure(16, 0, {0x55, 0x66, 0x77, 0x88});
+    auto put_on = [&](const char* expected) {
+      SoftwarePortal real, emulated;
+      RealPortalBridge bridge(&emulated, Timed({dir, nullptr, nullptr}));
+      real.PlaceFigure(0, spyro);
+      Run(bridge, &real);
+      const int copy = FirstFigure(emulated);
+      const auto source = copy >= 0 ? emulated.Source(copy) : std::nullopt;
+      CHECK(source && source->filename() == expected);
+      CHECK(source && LoadFigureFile(*source) == spyro);
+      real.RemoveFigure(0);
+      Run(bridge, &real);
+    };
+    put_on("Spyro 88776655.dump");
+    std::filesystem::rename(dir / "Spyro 88776655.dump", dir / "chrome spyro 88776655.dump");
+    put_on("chrome spyro 88776655.dump");
+    CHECK(!std::filesystem::exists(dir / "Spyro 88776655.dump"));
+    // Another toy's renamed copy (another uid) is not this one's.
+    std::filesystem::rename(dir / "chrome spyro 88776655.dump", dir / "Chrome Spyro 11111111.dump");
+    put_on("Spyro 88776655.dump");
+    // A " (2)" copy is not the toy's own copy either.
+    std::filesystem::copy_file(dir / "Spyro 88776655.dump", dir / "Chrome Spyro 88776655 (2).dump");
+    put_on("Spyro 88776655.dump");
+    std::filesystem::remove(dir / "Chrome Spyro 88776655 (2).dump");
+    // Copied instead of renamed, the plain-named copy is still this toy's: on the portal through the menu, it keeps
+    // the toy out as its own backup does (#62 4 below).
+    std::filesystem::copy_file(dir / "Spyro 88776655.dump", dir / "Chrome Spyro 88776655.dump");
+    {
+      SoftwarePortal real, emulated;
+      std::vector<std::string> left_out;
+      RealPortalBridge::Options options{dir, nullptr, nullptr};
+      options.on_backup_in_use = [&](const std::string& name) { left_out.push_back(name); };
+      RealPortalBridge bridge(&emulated, Timed(options));
+      emulated.PlaceFigure(2, spyro, dir / "Spyro 88776655.dump");  // loaded through the menu
+      real.PlaceFigure(0, spyro);
+      Run(bridge, &real);
+      CHECK(left_out.size() == 1 && left_out[0] == "Chrome Spyro");
+      CHECK(!emulated.HasFigure(kMaxFigures - 1));
+      CHECK(bridge.RealUids().empty());
+    }
+  }
+
+  // A PC so busy that the bridge's next step comes only 700 ms later, longer than it waits for a reply (250 ms): what the
+  // portal answered meanwhile counts, so nothing is asked twice, the figure is whole and the game's write arrives.
+  {
+    SoftwarePortal inner, emulated;
+    Habits real(&inner);
+    RealPortalBridge bridge(&emulated, Timed({dir, nullptr, nullptr}));
+    const auto slow_steps = [&](int steps) {
+      for (int i = 0; i < steps; ++i, Wait(std::chrono::milliseconds(700))) bridge.Step(&real);
+    };
+    inner.PlaceFigure(0, chop);
+    slow_steps(200);
+    const int copy = FirstFigure(emulated);
+    CHECK(copy == kMaxFigures - 1);
+    CHECK(emulated.Figure(copy) == chop);
+    CHECK(std::count_if(real.sent.begin(), real.sent.end(), [](const Report& r) { return r[0] == 'Q'; }) ==
+          std::ptrdiff_t(kBlockCount));
+    emulated.SetWriteCallback([&](int slot, const WrittenFigure& data, const std::optional<std::filesystem::path>&) {
+      bridge.OnEmulatedWrite(slot, data);
+    });
+    GameWrite(emulated, copy, 8, 0xA1);
+    slow_steps(16);  // the toy is looked at again between the writes
+    CHECK(std::count_if(real.sent.begin(), real.sent.end(), [](const Report& r) { return r[0] == 'W'; }) == 1);
+    const auto on_real = inner.Figure(0);
+    CHECK(on_real && BlockIs(*on_real, 8, 0xA1));
   }
 
   std::filesystem::remove_all(dir);

@@ -18,6 +18,18 @@ std::string BuildGameReport(const std::filesystem::path& work_dir,
                             const std::filesystem::path& exe_dir, const std::string& program,
                             const std::vector<std::pair<std::string, std::string>>& private_words);
 
+// The first lines of a report, "name: value" each: what a reader looks for first and what a script groups reports by. `logs`
+// are the sessions' logs, the newest first (their start and their end are enough), `note` the newest problem note or empty,
+// `program` the exe's name. A line without an answer is left out. Plain C++, for Core of Light's report too.
+std::string SessionSummary(const std::string& program, const std::vector<std::string>& logs, const std::string& note);
+// What the private words don't cover, for the games' report and Core of Light's: the name of any user folder, also the short one
+// Windows writes ("TIMBEI~1"), the folders of every path, the names of figure files and sound devices, and a user_name from
+// the settings. Paths on the game's own disc stay. After the private words. Plain C++.
+std::string CleanReportText(const std::string& text);
+
+// A log as SessionSummary wants it: whole when it is small, else its start and its end.
+std::string ReadSessionLog(const std::filesystem::path& log);
+
 // The words to keep private: the Windows user's folder, user name and computer name; on Linux
 // the home folder, user and host name (PosixPrivateWords).
 std::vector<std::pair<std::string, std::string>> PrivateWords();

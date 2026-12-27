@@ -57,18 +57,45 @@ int main() {
   CHECK(ElementOf("Crypt Crusher") == Element::kUndead);
   // Creation crystals by id: "Magic Bazooker" contains Zook (Life).
   CHECK(ElementOf("Magic Bazooker") == Element::kMagic);
+  // And no crystal is a version of a character whose name is in its own.
+  for (const SkylanderInfo& sky : AllSkylanders()) {
+    if (sky.category == "Creation Crystals") CHECK(CharacterName(sky).empty());
+  }
   CHECK(ElementOf("Cy (@echoseeker715)") == Element::kMagic);
   // Traps have none, though "Fire Torch" contains Torch (Fire).
   CHECK(ElementOf("Fire Torch (Eternal Flame)") == Element::kNone);
-  CHECK(ElementOf("Kaos") == Element::kNone);
+  // Kaos and his traps: the Kaos element (Core of Light #71, 2026-12-02).
+  CHECK(ElementOf("Kaos") == Element::kKaos);
+  CHECK(ElementOf("Kaos Trap") == Element::kNone);  // a trap: no character element
+  {
+    const SkylanderInfo* trap = ByName("Kaos Trap");
+    CHECK(trap && TrapElement(*trap) == Element::kKaos);
+    const SkylanderInfo* water = ByName("Water Tiki (Tidal Tiki)");
+    CHECK(water && TrapElement(*water) == Element::kWater);
+  }
 
-  // Every character entry has an element, but Kaos (an element of his own), the Hand of Fate (a
-  // magic item among Trap Team's variants) and a creation crystal with an id of no element.
+  // An unreleased figure is its released twin's character, with that element (Core of Light
+  // #194); one without a twin has neither.
+  {
+    const SkylanderInfo* food_fight = ByName("Instant Food Fight");
+    CHECK(food_fight && CharacterName(*food_fight) == "Food Fight");
+    CHECK(food_fight && FigureElement(*food_fight) == FigureElement(*ByName("Food Fight")));
+    CHECK(food_fight && FigureElement(*food_fight) != Element::kNone);
+    const SkylanderInfo* corrupted = ByName("Corrupted Air Acorn 1");  // an unreleased crystal: its id says the element
+    CHECK(corrupted && FigureElement(*corrupted) == Element::kAir);
+    const SkylanderInfo* hot_streak = ByName("Instant Hot Streak");
+    CHECK(hot_streak && CharacterName(*hot_streak) == CharacterName(*ByName("Hot Streak")));
+    const SkylanderInfo* minion = ByName("Debug Minion");
+    CHECK(minion && CharacterName(*minion).empty() && FigureElement(*minion) == Element::kNone);
+  }
+
+  // The gold Hand of Fate is a magic item like the plain one, not a variant.
+  CHECK(ByName("Legendary Hand of Fate") && ByName("Legendary Hand of Fate")->category == "Items");
+
+  // Every character entry has an element.
   for (const SkylanderInfo& sky : AllSkylanders()) {
     bool character = sky.category != "Items" && sky.category != "Unreleased" && sky.category != "Traps";
-    bool exception = sky.name == "Kaos" || sky.name == "Legendary Hand of Fate" ||
-                     sky.name == "Earth Quickshot Bebop (@echoseeker715)";
-    if (character && !exception && FigureElement(sky) == Element::kNone) {
+    if (character && FigureElement(sky) == Element::kNone) {
       std::fprintf(stderr, "no element: %s\n", std::string(sky.name).c_str());
       CHECK(!"every character has an element");
     }
@@ -138,8 +165,52 @@ int main() {
 
   CHECK(DisplayName("Dragon_s Peak") == "Dragon's Peak");
   CHECK(DisplayName("Spyro") == "Spyro");
+  CHECK(ChestCardName("Bronze Mystery Chest 1") == "Bronze Mystery Chest");
+  CHECK(ChestCardName("Blue Chest 1 (Cursed Tiki Temple)") == "Blue Chest (Cursed Tiki Temple)");
+  CHECK(ChestCardName("Bronze Mystery Chest 12") == "Bronze Mystery Chest 12");
+  CHECK(ChestCardName("Platinum Treasure Chest") == "Platinum Treasure Chest");
   CHECK(DisplayName("Eon\xE2\x80\x99s Elite Boomer") == "Eon's Elite Boomer");
+  // The marks of the special toys, a variant's as its base figure's.
+  auto kind = [](std::string_view name) {
+    const SkylanderInfo* sky = ByName(name);
+    return sky ? ToyKindOf(*sky) : ToyKind::kNone;
+  };
+  CHECK(kind("Spyro") == ToyKind::kNone);
+  CHECK(kind("Tree Rex") == ToyKind::kGiant);
+  CHECK(kind("Legendary Bouncer") == ToyKind::kGiant);
+  CHECK(kind("Nitro Freeze Blade Top") == ToyKind::kSwapper);
+  CHECK(kind("Snap Shot") == ToyKind::kTrapMaster);
+  CHECK(kind("Spitfire") == ToyKind::kSuperCharger);
+  CHECK(kind("Hot Streak") == ToyKind::kNone);
+  CHECK(kind("King Pen") == ToyKind::kSensei);
+  CHECK(kind("Sparx Dragonfly") == ToyKind::kNone);
+  // Imaginators' battle classes: the game's numbers, and the class each Sensei teaches.
+  auto teaches = [](std::string_view name) {
+    const SkylanderInfo* sky = ByName(name);
+    const BattleClass* c = sky ? SenseiBattleClass(sky->id) : nullptr;
+    return std::string_view(c ? c->english : "none");
+  };
+  CHECK(teaches("Ambush") == "Knight");
+  CHECK(teaches("King Pen") == "Brawler");
+  CHECK(teaches("Tae Kwon Crow") == "Ninja");
+  CHECK(teaches("Golden Queen") == "Sorcerer");
+  CHECK(teaches("Wolfgang") == "Bowslinger");
+  CHECK(teaches("Buckshot") == "Bowslinger");
+  CHECK(teaches("Hood Sickle") == "Sentinel");
+  CHECK(teaches("Kaos") == "none");
+  CHECK(teaches("Spyro") == "none");
+  CHECK(!SenseiBattleClass(600) && !SenseiBattleClass(632));
+  size_t senseis = 0;
+  for (const SkylanderInfo& sky : AllSkylanders()) {
+    if (sky.category != "Senseis" && sky.category != "Villain Senseis") continue;
+    ++senseis;
+    CHECK(SenseiBattleClass(sky.id) || CharacterName(sky) == "Kaos");
+  }
+  CHECK(senseis >= 31);
+  for (const BattleClass& c : kBattleClasses) CHECK(FindBattleClass(c.number) == &c);
+  CHECK(!FindBattleClass(0) && !FindBattleClass(11) && !FindBattleClass(127));
   CHECK(ElementName(Element::kTech) == "Tech");
+  CHECK(ElementName(Element::kKaos) == "Kaos");
   CHECK(ElementName(Element::kNone).empty());
   return Finish("figure_info");
 }

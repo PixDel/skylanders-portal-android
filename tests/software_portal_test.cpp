@@ -21,6 +21,22 @@ static Report Cmd(std::initializer_list<uint8_t> bytes) {
   return r;
 }
 
+// One put on just now isn't on for long yet, an empty slot never.
+static void FigureOnForTest() {
+  using namespace std::chrono_literals;
+  SoftwarePortal portal;
+  portal.Write(Cmd({'A', 0x01}));
+  CHECK(!portal.FigureOnFor(2, 0ms));
+  CHECK(portal.PlaceFigure(2, FigureData{}));
+  portal.Read();
+  const auto placed = std::chrono::steady_clock::now();
+  CHECK(!portal.FigureOnFor(2, 1500ms, placed));
+  CHECK(portal.FigureOnFor(2, 1500ms, placed + 1500ms));
+  CHECK(portal.RemoveFigure(2));
+  CHECK(!portal.FigureOnFor(2, 1500ms, placed + 1h));
+  CHECK(!portal.FigureOnFor(-1, 0ms));
+}
+
 int main() {
   // Ready ('R') is answered with 52 02 1B, then idle reads are status reports.
   {
@@ -567,6 +583,89 @@ int main() {
     r = portal.Read();
     CHECK(r[0] == 0x51 && r[1] == 0x06 && r[2] == 12);
     CHECK(portal.IsLoading(6));  // still loading: the game asks again
+  }
+
+  FigureOnForTest();
+
+  // FiguresSettled: the game watches, and knows every figure that is on (a co-op guest's figure waits for it).
+  {
+    using namespace std::chrono_literals;
+    SoftwarePortal portal;
+    const auto settled_in = [&](std::chrono::milliseconds later) {
+      return portal.FiguresSettled(2s, 8s, std::chrono::steady_clock::now() + later);
+    };
+    CHECK(!settled_in(60s));  // nobody watches the portal yet
+    portal.PlaceFigure(0, FigureData{});
+    portal.Write(Cmd({'A', 0x01}));
+    CHECK(!settled_in(0s));
+    CHECK(!settled_in(7s));
+    CHECK(settled_in(9s));  // never read: it holds nobody up for ever
+    portal.Write(Cmd({'Q', 0x20, 0}));
+    CHECK(!settled_in(1s));
+    CHECK(settled_in(3s));
+    // The next one starts anew, the first stays known.
+    portal.PlaceFigure(1, FigureData{});
+    CHECK(!settled_in(3s));
+    portal.Write(Cmd({'Q', 0x21, 0}));
+    CHECK(settled_in(3s));
+    // A swap isn't settled before the new figure is in and read.
+    portal.PlaceFigure(1, FigureData{});
+    CHECK(!settled_in(60s));
+    while (portal.Read()[0] != 0x53) {
+    }
+    CHECK(!settled_in(3s));
+    portal.Write(Cmd({'Q', 0x21, 0}));
+    CHECK(settled_in(3s));
+    portal.RemoveFigure(1);
+    CHECK(settled_in(3s));
+  }
+
+  // LastWrite: of the figure that stands there, not of the one before it.
+  {
+    SoftwarePortal portal;
+    CHECK(!portal.LastWrite(0) && !portal.LastWrite(-1));
+    portal.PlaceFigure(0, FigureData{});
+    portal.Write(Cmd({'A', 0x01}));
+    portal.Write(Cmd({'Q', 0x20, 8}));
+    CHECK(!portal.LastWrite(0));
+    const auto before = std::chrono::steady_clock::now();
+    portal.Write(Cmd({'W', 0x20, 8}));
+    CHECK(portal.LastWrite(0) && *portal.LastWrite(0) >= before);
+    CHECK(!portal.LastWrite(1));
+    portal.PlaceFigure(0, FigureData{});
+    CHECK(portal.LastWrite(0));  // the old one is still there for a report
+    while (portal.Read()[0] != 0x53) {
+    }
+    CHECK(!portal.LastWrite(0));
+    portal.Write(Cmd({'W', 0x20, 8}));
+    portal.RemoveFigure(0);
+    CHECK(!portal.LastWrite(0));
+    portal.PlaceFigure(0, FigureData{});
+    CHECK(!portal.LastWrite(0));
+  }
+
+  // FilesInUse: every file the game can still write to, also in the middle of a swap and of a write.
+  {
+    using Files = std::vector<std::filesystem::path>;
+    SoftwarePortal portal;
+    Files during;
+    portal.SetWriteCallback([&](int slot, const FigureData&, const std::optional<std::filesystem::path>&) {
+      portal.RemoveFigure(slot);  // off while its last write is still being saved
+      during = portal.FilesInUse();
+    });
+    CHECK(portal.FilesInUse().empty());
+    portal.PlaceFigure(0, FigureData{}, "a.dump");
+    portal.PlaceFigure(1, FigureData{});
+    CHECK(portal.FilesInUse() == Files{"a.dump"});
+    portal.Write(Cmd({'A', 0x01}));
+    portal.PlaceFigure(0, FigureData{}, "b.dump");
+    CHECK((portal.FilesInUse() == Files{"a.dump", "b.dump"}));
+    while (portal.Read()[0] != 0x53) {
+    }
+    CHECK(portal.FilesInUse() == Files{"b.dump"});
+    portal.Write(Cmd({'W', 0x20, 8}));
+    CHECK(during == Files{"b.dump"});
+    CHECK(portal.FilesInUse().empty());
   }
 
   return Finish("software_portal");

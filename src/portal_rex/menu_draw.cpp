@@ -17,6 +17,7 @@
 #include <rex/input/touch/touch_input_driver.h>
 #endif
 
+#include "portal/tab_row.h"
 #include "portal_rex/font_file.h"
 #include "portal_rex/game_font.h"
 #include "portal_rex/input_pictures.h"
@@ -406,7 +407,7 @@ void GradientRect(ImDrawList* dl, ImVec2 a, ImVec2 b, ImU32 top, ImU32 bottom, f
                                                 bottom);
 }
 
-void DrawPanel(ImDrawList* dl, ImVec2 p0, ImVec2 p1) {
+void DrawPanel(ImDrawList* dl, ImVec2 p0, ImVec2 p1, bool glow) {
   // morpheus284's stone frame from the launcher around the panel (the owner 2026-11-18 on the sketch: yes, only the
   // frame, on all menus of all six games), in place of the gold rim. A 9-slice of the card's rim (assets/menu_frame.png,
   // 491 x 959): its 64 px corners keep their shape, the edges stretch, the middle stays open. Its rim (opaque from 7 to
@@ -423,11 +424,13 @@ void DrawPanel(ImDrawList* dl, ImVec2 p0, ImVec2 p1) {
                     r);
   // Slightly see-through, with a magic glow from the top.
   dl->AddRectFilled(p0, p1, Rgba(16, 22, 60, 205), r);
-  const ImVec2 glow{(p0.x + p1.x) / 2, p0.y + S(40)};
-  for (int i = 6; i >= 1; --i) {
-    const float g = float(i) / 6.0f;
-    dl->AddEllipseFilled(glow, {(p1.x - p0.x) * 0.45f * g, S(220) * g},
-                         IM_COL32(90, 70, 200, int(16 * (1.0f - g) + 4)));
+  const ImVec2 light{(p0.x + p1.x) / 2, p0.y + S(40)};
+  // Many faint steps: with six the rings showed.
+  constexpr int kGlowSteps = 30;
+  for (int i = glow ? kGlowSteps : 0; i >= 1; --i) {
+    const float g = float(i) / kGlowSteps;
+    dl->AddEllipseFilled(light, {(p1.x - p0.x) * 0.45f * g, S(220) * g},
+                         IM_COL32(90, 70, 200, 2), 0, 64);
   }
   if (!framed) {
     dl->AddRect(p0, p1, kGold, r, 0, S(4));
@@ -704,73 +707,6 @@ void ScrollList(size_t& first, size_t& followed, float& wheel, size_t chosen, si
   ScrollList(first, followed, wheel, chosen, visible, total, wheel_on);
 }
 
-namespace {
-// The finger (or mouse) that holds a ListScroll: where it was last frame, whether it scrolled yet. `scrolled`
-// stays until the frame after the release, so that release isn't a tap (Tapped).
-struct RowsDrag {
-  const ListScroll* list = nullptr;
-  float start_y = 0.0f, last_y = 0.0f;
-  bool scrolled = false;
-  int released_frame = -1;
-} g_rows_drag;
-}  // namespace
-
-size_t ScrollRows(ListScroll& s, size_t chosen, size_t total, float pitch, ImVec2 a, ImVec2 b, bool on) {
-  const ImGuiIO& io = ImGui::GetIO();
-  RowsDrag& d = g_rows_drag;
-  const float view = b.y - a.y;
-  const float dt = std::max(io.DeltaTime, 1.0f / 240.0f);
-  const float max_pos = std::max(0.0f, float(total) * pitch - view);
-  if (on && pitch > 0.0f && ImGui::IsMouseClicked(0) && ImGui::IsMouseHoveringRect(a, b, false)) {
-    d.list = &s;
-    d.start_y = d.last_y = io.MousePos.y;
-    d.scrolled = false;
-    s.velocity = 0.0f;  // a finger stops a gliding list
-  }
-  if (d.list == &s) {
-    if (!on || !io.MouseDown[0]) {
-      d.list = nullptr;
-      if (d.scrolled) {
-        d.released_frame = ImGui::GetFrameCount();
-        if (std::fabs(s.velocity) < 60.0f) s.velocity = 0.0f;
-      }
-    } else {
-      // A few pixels of slack, so that a tap that wobbles stays a tap.
-      if (!d.scrolled && std::fabs(io.MousePos.y - d.start_y) > std::max(8.0f, pitch * 0.12f)) {
-        d.scrolled = true;
-        d.last_y = io.MousePos.y;
-      }
-      if (d.scrolled) {
-        const float dy = io.MousePos.y - d.last_y;
-        d.last_y = io.MousePos.y;
-        s.pos -= dy;
-        s.velocity = 0.6f * s.velocity + 0.4f * (-dy / dt);
-        s.followed = chosen;  // the choice stays; the list doesn't jump back to it
-      }
-    }
-  } else if (s.velocity != 0.0f) {
-    s.pos += s.velocity * dt;
-    s.velocity *= std::exp(-4.0f * dt);
-    if (std::fabs(s.velocity) < 20.0f) s.velocity = 0.0f;
-  }
-  if (on && io.MouseWheel != 0.0f && ImGui::IsMouseHoveringRect(a, b, false)) {
-    s.pos -= io.MouseWheel * pitch;
-    s.velocity = 0.0f;
-  }
-  if (chosen != s.followed) {
-    s.followed = chosen;
-    const float top = float(chosen) * pitch;
-    if (top < s.pos) s.pos = top;
-    if (top + pitch > s.pos + view) s.pos = top + pitch - view;
-    s.velocity = 0.0f;
-  }
-  if (s.pos < 0.0f || s.pos > max_pos) {
-    s.pos = std::clamp(s.pos, 0.0f, max_pos);
-    s.velocity = 0.0f;
-  }
-  return pitch > 0.0f ? static_cast<size_t>(s.pos / pitch) : 0;
-}
-
 bool MouseHovers(ImVec2 a, ImVec2 b) {
   const ImGuiIO& io = ImGui::GetIO();
   return io.MouseSource != ImGuiMouseSource_TouchScreen && ImGui::IsMouseHoveringRect(a, b) &&
@@ -791,10 +727,7 @@ bool Tapped() {
   if (ImGui::GetIO().MouseDragMaxDistanceSqr[0] > 32.0f * 32.0f) return false;
   const ListDrag& d = g_list_drag;
   if (d.list && d.scrolled) return false;
-  if (d.scrolled && d.released_frame >= ImGui::GetFrameCount() - 1) return false;
-  const RowsDrag& r = g_rows_drag;
-  if (r.list && r.scrolled) return false;
-  return !(r.scrolled && r.released_frame >= ImGui::GetFrameCount() - 1);
+  return !(d.scrolled && d.released_frame >= ImGui::GetFrameCount() - 1);
 }
 
 void FadeVertices(ImDrawList* dl, int first_vertex, float alpha) {
@@ -805,6 +738,42 @@ void FadeVertices(ImDrawList* dl, int first_vertex, float alpha) {
     const uint32_t a = (col >> IM_COL32_A_SHIFT) & 0xFF;
     col = (col & ~IM_COL32_A_MASK) | (uint32_t(float(a) * alpha) << IM_COL32_A_SHIFT);
   }
+}
+
+int DrawTabRow(ImDrawList* dl, ImVec2 a, float right, const std::vector<std::string>& titles, size_t active,
+               size_t& first, bool clickable) {
+  const float h = S(46), font = S(22), pad = S(40), gap = S(12), arrow = S(26);
+  std::vector<float> text;
+  text.reserve(titles.size());
+  for (const std::string& title : titles) text.push_back(TextSize(BoldFont(), font, title).x);
+  // At most a quarter smaller (22 -> 16.5 at 1080p) before the row scrolls instead.
+  const portal::TabRowLayout row = portal::LayoutTabRow(text, pad, gap, right - a.x, active, 0.75f, arrow, first);
+  first = row.first;
+  const bool click = clickable && ImGui::IsMouseClicked(0);
+  int clicked = -1;
+  const float size = font * row.scale;
+  float x = a.x + (row.more_left ? arrow : 0.0f);
+  for (size_t i = row.first; i < row.last; ++i) {
+    const ImVec2 t0{x, a.y}, t1{x + (text[i] + pad) * row.scale, a.y + h};
+    // The layout keeps a chosen index past the end on the last tab (a page list that got shorter): mark that one too.
+    const bool chosen = i == std::min(active, titles.size() - 1);
+    dl->AddRectFilled(t0, t1, chosen ? kGold : IM_COL32(255, 255, 255, 26), S(23));
+    if (chosen) dl->AddRect(t0, t1, IM_COL32(255, 240, 190, 255), S(23), 0, S(2));
+    Label(dl, BoldFont(), size, {t0.x + pad * row.scale / 2, CapCentredY(t0.y + h / 2, size)}, chosen ? kInk : kDim,
+          titles[i]);
+    if (click && ImGui::IsMouseHoveringRect(t0, t1)) clicked = int(i);
+    x = t1.x + gap * row.scale;
+  }
+  // The arrows: a small triangle in the middle of the room left for it.
+  auto draw_arrow = [&](float cx, bool left, size_t target) {
+    const float cy = a.y + h / 2, w = S(6), half = S(9);
+    const float tip = left ? cx - w : cx + w, back = left ? cx + w : cx - w;
+    dl->AddTriangleFilled({back, cy - half}, {tip, cy}, {back, cy + half}, kDim);
+    if (click && ImGui::IsMouseHoveringRect({cx - arrow / 2, a.y}, {cx + arrow / 2, a.y + h})) clicked = int(target);
+  };
+  if (row.more_left) draw_arrow(a.x + arrow / 2, true, row.first - 1);
+  if (row.more_right) draw_arrow(right - arrow / 2, false, row.last);
+  return clicked;
 }
 
 bool GermanText() {

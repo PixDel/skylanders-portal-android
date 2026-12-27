@@ -13,6 +13,8 @@ option(SKYLANDERS_PORTAL_TESTS "Build skylanders-portal unit tests" ON)
 
 # skylanders_game_icon(): the game's logo from its disc as the exe's icon (cmake/game_icon.cmake).
 include(cmake/game_icon.cmake)
+# skylanders_version_info(): who made the program, in the exe / DLL itself (cmake/version_info.cmake).
+include(cmake/version_info.cmake)
 # skylanders_game_xex(): a game's disc check, its installer CLI and tests (cmake/game_xex.cmake).
 include(cmake/game_xex.cmake)
 
@@ -45,15 +47,27 @@ endif()
 
 # skylanders_portal_figures: only the figure files (catalog, names, elements, stats), for programs
 # without the SDK such as the Core of Light launcher. On Windows it needs no SDK tree: AES and MD5
-# come from Windows (CNG). Built whenever REXSDK_DIR isn't set.
+# come from Windows (CNG). Built whenever REXSDK_DIR isn't set. one_copy.cpp: the launcher looks up a
+# game that runs already on a data folder (FindDataFolderHolder). shared_files.cpp and what it needs: a figure the
+# launcher resets or replaces keeps out of the games' Shared progress (LeaveOutOfSharedProgress).
 set(SKYLANDERS_PORTAL_FIGURE_SOURCES
     src/portal/data_folder.cpp
+    src/portal/edited_figures.cpp
     src/portal/figure_catalog.cpp
     src/portal/figure_crypto.cpp
+    src/portal/figure_edit.cpp
     src/portal/figure_file.cpp
     src/portal/figure_info.cpp
     src/portal/figure_stats.cpp
+    src/portal/figure_wish.cpp
+    src/portal/figures_folder_use.cpp
     src/portal/menu_favourites.cpp
+    src/portal/one_copy.cpp
+    src/portal/save_area.cpp
+    src/portal/shared_files.cpp
+    src/portal/shared_progress.cpp
+    src/portal/soul_gem_cache.cpp
+    src/portal/soul_gem_view.cpp
     src/portal/trap_villain.cpp
 )
 if(NOT REXSDK_DIR)
@@ -101,27 +115,55 @@ endif()
 add_library(skylanders_portal_core STATIC
     src/portal/audio.cpp
     src/portal/data_folder.cpp
+    src/portal/edited_figures.cpp
     src/portal/figure_catalog.cpp
     src/portal/figure_crypto.cpp
+    src/portal/figure_edit.cpp
     src/portal/figure_file.cpp
     src/portal/figure_info.cpp
     src/portal/figure_stats.cpp
+    src/portal/figure_wish.cpp
+    src/portal/figures_folder_use.cpp
     src/portal/g726.cpp
     src/portal/hybrid/real_portal_bridge.cpp
+    src/portal/hybrid/toy_gate.cpp
+    src/portal/hybrid/toy_save.cpp
     src/portal/menu_favourites.cpp
     src/portal/mod_list.cpp
+    src/portal/network_figures.cpp
+    src/portal/guest_library.cpp
+    src/portal/enlarge_picture.cpp
+    src/portal/gone_pads.cpp
+    src/portal/health_ledger.cpp
     src/portal/old_portal_light.cpp
+    src/portal/player_ring.cpp
+    src/portal/portal_claim.cpp
     src/portal/portal_mode.cpp
     src/portal/problem_report_text.cpp
     src/portal/prompt_icons.cpp
     src/portal/prompt_tables.cpp
     src/portal/run_logic.cpp
+    src/portal/save_area.cpp
+    src/portal/save_wait.cpp
+    src/portal/run_seller.cpp
+    src/portal/shop_page.cpp
     src/portal/save_medals.cpp
+    src/portal/settings_lines.cpp
+    src/portal/shared_files.cpp
+    src/portal/shared_progress.cpp
+    src/portal/soul_gem_cache.cpp
+    src/portal/soul_gem_view.cpp
     src/portal/soul_gem_names.cpp
+    src/portal/one_copy.cpp
+    src/portal/player_columns.cpp
+    src/portal/swap_wheel.cpp
+    src/portal/tab_row.cpp
+    src/portal/vv_save.cpp
     src/portal/xbox_frame.cpp
     src/portal/software/software_portal.cpp
     src/portal/traffic_log.cpp
     src/portal/trap_villain.cpp
+    src/portal/twin_pads.cpp
     src/portal/xam_bridge.cpp
     "${REXSDK_DIR}/thirdparty/aes_128/aes.c"
     "${REXSDK_DIR}/thirdparty/libmspack/cabextract/md5.c"
@@ -138,21 +180,42 @@ endif()
 
 if(SKYLANDERS_PORTAL_TESTS)
     enable_testing()
-    foreach(t portal_framing_test portal_mode_test software_portal_test figure_file_test
+    foreach(t portal_framing_test portal_claim_test portal_mode_test software_portal_test figure_file_test
               figure_catalog_test figure_crypto_test figure_stats_test audio_test xam_bridge_test
-              trap_villain_test g726_test figure_info_test real_portal_bridge_test traffic_log_test
-              old_portal_light_test prompt_icons_test run_logic_test save_medals_test soul_gem_names_test mod_list_test
-              menu_favourites_test problem_report_test case_path_test font_file_test)
+              trap_villain_test g726_test figure_info_test real_portal_bridge_test toy_save_test traffic_log_test
+              old_portal_light_test finish_once_test prompt_icons_test run_logic_test save_medals_test soul_gem_names_test mod_list_test
+              vv_save_test vv_tracker_bits_test menu_favourites_test problem_report_test centred_picture_test case_path_test font_file_test
+              soul_gem_cache_test soul_gem_view_test slot_saves_test player_ring_test script_numbers_test tab_row_test imaginator_picture_test
+              player_columns_test twin_pads_test gone_pads_test data_folder_test one_copy_test network_figures_test guest_library_test network_pad_test
+              settings_lines_test setting_look_test picture_preset_test swap_wheel_test screen_place_test object_toy_test
+              health_ledger_test enlarge_picture_test toy_gate_test figure_wish_test toast_text_test figure_edit_test edited_figures_test shared_progress_test
+              shared_files_test shared_files_review_test run_seller_test shop_page_test soul_gem_frame_test older_hint_test save_wait_test)
         add_executable(skylanders_${t} tests/${t}.cpp)
         target_include_directories(skylanders_${t} PRIVATE tests)
         target_link_libraries(skylanders_${t} PRIVATE skylanders_portal_core)
         add_test(NAME skylanders_${t} COMMAND skylanders_${t})
     endforeach()
-    # Every case of the bridge test sits in main() with its own bridge and portal (16 figures of 1 KB and more each);
+    # Every case of the bridge and the portal test sits in main() with its own portal (16 figures of 1 KB and more each);
     # without optimization MSVC gives each scope its own stack space, more than Windows' default 1 MB together, and
     # the README's plain build stopped with a stack overflow. 8 MB, as Linux gives a main thread anyway.
     if(MSVC)
         target_link_options(skylanders_real_portal_bridge_test PRIVATE /STACK:8388608)
+        target_link_options(skylanders_software_portal_test PRIVATE /STACK:8388608)
+        target_link_options(skylanders_toy_gate_test PRIVATE /STACK:8388608)
+    endif()
+    # The alchemy library's own (only where it is built: an SDK tree or SKYLANDERS_STB_DIR for stb).
+    if(TARGET skylanders_alchemy)
+        foreach(t xenos_dxt_test alchemy_blocks_test)
+            add_executable(skylanders_${t} tests/${t}.cpp)
+            target_include_directories(skylanders_${t} PRIVATE tests)
+            target_link_libraries(skylanders_${t} PRIVATE skylanders_alchemy)
+            add_test(NAME skylanders_${t} COMMAND skylanders_${t})
+        endforeach()
+        # Between the two libraries: the games compile it into skylanders_portal_rex.
+        add_executable(skylanders_ui_pictures_test tests/ui_pictures_test.cpp src/portal/ui_pictures.cpp)
+        target_include_directories(skylanders_ui_pictures_test PRIVATE tests)
+        target_link_libraries(skylanders_ui_pictures_test PRIVATE skylanders_portal_core skylanders_alchemy)
+        add_test(NAME skylanders_ui_pictures_test COMMAND skylanders_ui_pictures_test)
     endif()
 endif()
 
@@ -175,10 +238,18 @@ if(TARGET rex::runtime)
 
     add_library(skylanders_portal_rex STATIC
         src/portal_rex/portal_rex.cpp
+        src/portal_rex/one_copy_guard.cpp
+        src/portal_rex/closing.cpp
         src/portal_rex/portal_overlay_dialog.cpp
         src/portal_rex/portal_menu.cpp
         src/portal_rex/portal_menu_input.cpp
+        src/portal_rex/network_pad.cpp
+        src/portal_rex/network_figures.cpp
         src/portal_rex/menu_draw.cpp
+        src/portal_rex/portal_look.cpp
+        src/portal_rex/figure_wish_look.cpp
+        src/portal_rex/element_shape.cpp
+        src/portal_rex/stone_portal.cpp
         src/portal_rex/achievements_ui.cpp
         src/portal_rex/discord_presence.cpp
         src/portal_rex/input_pictures.cpp
@@ -187,14 +258,24 @@ if(TARGET rex::runtime)
         src/portal_rex/settings_menu.cpp
         src/portal_rex/settings_schema.cpp
         src/portal_rex/button_prompts.cpp
+        src/portal_rex/sharper_pictures.cpp
+        src/portal/ui_pictures.cpp
         src/portal_rex/title_music.cpp
+        src/portal_rex/title_icon.cpp
         src/portal_rex/png_file.cpp
+        src/portal_rex/pc_facts.cpp
         src/portal_rex/problem_note.cpp
         src/portal_rex/problem_report.cpp
         src/portal_rex/movie_skip.cpp
         src/portal_rex/file_watch.cpp
         src/portal_rex/soul_gems.cpp
+        src/portal_rex/run_files.cpp
         src/portal_rex/run_rules.cpp
+        src/portal_rex/run_seller.cpp
+        src/portal_rex/run_shop.cpp
+        src/portal_rex/run_shop_look.cpp
+        src/portal_rex/no_healing.cpp
+        src/portal_rex/shared_progress_play.cpp
         src/portal_rex/mods.cpp
         src/portal_rex/remapper_check.cpp
         src/portal/usb/usb_portal.cpp
@@ -202,6 +283,9 @@ if(TARGET rex::runtime)
         src/portal/usb/winusb_portal_io.cpp
         src/portal_rex/sdl_audio_sink.cpp
         src/portal_rex/speaker_overlay.cpp
+        src/portal_rex/extra_player_hud.cpp
+        src/portal_rex/player_places.cpp
+        src/portal_rex/portal_driver_clock.cpp
         src/portal_rex/dev_overlay.cpp
         src/portal/system_locale.cpp
         # Test tools: scripted input, memory watches, the crash report, GPU crash diagnostics,
@@ -213,15 +297,18 @@ if(TARGET rex::runtime)
     )
     target_include_directories(skylanders_portal_rex PUBLIC src)
     target_include_directories(skylanders_portal_rex PRIVATE "${REXSDK_DIR}/thirdparty/imgui")
-    # The in-game menus' stone frame (morpheus284's art from Core of Light, CC BY 4.0; assets/README.md) built into
-    # the program as bytes (menu_frame_png.inc, included by portal_menu.cpp); rewritten only when the picture changes.
-    set(SKYLANDERS_FRAME_PNG "${CMAKE_CURRENT_SOURCE_DIR}/assets/menu_frame.png")
-    file(READ "${SKYLANDERS_FRAME_PNG}" _skylanders_frame_hex HEX)
-    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _skylanders_frame_bytes "${_skylanders_frame_hex}")
-    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated/menu_frame_png.inc.new" "${_skylanders_frame_bytes}\n")
-    configure_file("${CMAKE_CURRENT_BINARY_DIR}/generated/menu_frame_png.inc.new"
-                   "${CMAKE_CURRENT_BINARY_DIR}/generated/menu_frame_png.inc" COPYONLY)
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${SKYLANDERS_FRAME_PNG}")
+    # The in-game menus' stone frame and the portal menu's button bar (morpheus284's art from Core of Light, CC BY 4.0;
+    # assets/README.md) and the menus' own symbols, built into the program as bytes (menu_frame_png.inc and so on, included by
+    # portal_menu.cpp); rewritten only when the picture changes.
+    foreach(_name menu_frame menu_bar menu_symbols setting_resolution)
+        set(_png "${CMAKE_CURRENT_SOURCE_DIR}/assets/${_name}.png")
+        file(READ "${_png}" _hex HEX)
+        string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _bytes "${_hex}")
+        file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated/${_name}_png.inc.new" "${_bytes}\n")
+        configure_file("${CMAKE_CURRENT_BINARY_DIR}/generated/${_name}_png.inc.new"
+                       "${CMAKE_CURRENT_BINARY_DIR}/generated/${_name}_png.inc" COPYONLY)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_png}")
+    endforeach()
     # The PlayStation button prompts by Laytonator2 (Core of Light #112, CC BY 4.0; assets/README.md), built in the
     # same way: one array per picture, named after its file (prompt_art_png.inc, included by button_prompts.cpp).
     set(_skylanders_art "")
@@ -248,6 +335,8 @@ if(TARGET rex::runtime)
         set(_skylanders_hidapi hidapi::hidapi)
     endif()
     target_link_libraries(skylanders_portal_rex PUBLIC skylanders_portal_core rex::runtime ${_skylanders_hidapi} SDL3::SDL3)
+    # ui_pictures.cpp reads a texture's blocks (Core of Light #282).
+    target_link_libraries(skylanders_portal_rex PRIVATE skylanders_alchemy)
     # The SDK's FFmpeg decodes the title music from the disc (title_music.cpp).
     target_link_libraries(skylanders_portal_rex PRIVATE libavcodec libavutil)
     if(WIN32)

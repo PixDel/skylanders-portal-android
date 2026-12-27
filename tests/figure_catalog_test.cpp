@@ -1,3 +1,5 @@
+#include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <string_view>
@@ -6,6 +8,7 @@
 
 #include "portal/figure_catalog.h"
 #include "portal/figure_file.h"
+#include "portal/figure_info.h"
 #include "portal/trap_villain.h"
 #include "test_util.h"
 
@@ -17,7 +20,38 @@ static void Touch(const fs::path& p) {
   std::ofstream(p, std::ios::binary) << "x";
 }
 
+// A figure file is read again only when its time or size changed (LoadFigureFileKept).
+static void TestKeptFiles() {
+  const fs::path file = fs::temp_directory_path() / L"gr_kept_figure.dump";
+  const auto write = [&](uint8_t value, fs::file_time_type time) {
+    FigureData data{};
+    data[100] = value;
+    std::ofstream(file, std::ios::binary).write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size()));
+    fs::last_write_time(file, time);
+  };
+  const auto value = [&] {
+    const auto data = LoadFigureFileKept(file, fs::last_write_time(file), fs::file_size(file));
+    return data ? int((*data)[100]) : -1;
+  };
+  const auto now = fs::file_time_type::clock::now();
+  const auto old = now - std::chrono::hours(1);
+  write(1, old);
+  CHECK(value() == 1);
+  write(2, old);  // the same time and size: what was read stands
+  CHECK(value() == 1);
+  write(3, old + std::chrono::minutes(1));
+  CHECK(value() == 3);
+  // Just written: read every time, two saves may carry one time (a USB stick's times are 2 s apart).
+  write(4, now);
+  CHECK(value() == 4);
+  write(5, now);
+  CHECK(value() == 5);
+  fs::remove(file);
+  CHECK(!LoadFigureFileKept(file, now, 1024));
+}
+
 int main() {
+  TestKeptFiles();
   fs::path root = fs::temp_directory_path() / L"gr_catalog_root";
   fs::remove_all(root);
 
@@ -143,6 +177,28 @@ int main() {
       CHECK(tree_rex->game == "Giants");
     }
     CHECK(FindSkylander(0xFFFF, 0xFFFF) == nullptr);
+  }
+
+  // Unreleased figures: only the checked ones are playable, each is in the catalog as
+  // "Unreleased", and one joins the released character with its id (Core of Light #194).
+  {
+    const SkylanderInfo* food_fight = FindSkylander(476, 17679);
+    CHECK(food_fight && food_fight->name == "Instant Food Fight" && IsPlayableUnreleased(*food_fight));
+    const SkylanderInfo* twin = food_fight ? ReleasedTwin(*food_fight) : nullptr;
+    CHECK(twin && twin->name == "Food Fight" && twin->category == "Cores");
+    const SkylanderInfo* legacy = FindSkylander(3999, 0);  // crashes Swap Force
+    CHECK(legacy && legacy->name == "Template Legacy" && !IsPlayableUnreleased(*legacy));
+    const SkylanderInfo* minion = FindSkylander(999, 4096);
+    CHECK(minion && ReleasedTwin(*minion) == nullptr);
+    const SkylanderInfo* released = FindSkylander(476, 12288);
+    CHECK(released && !IsPlayableUnreleased(*released));
+    size_t playable = 0;
+    for (const SkylanderInfo& sky : AllSkylanders()) {
+      if (!IsPlayableUnreleased(sky)) continue;
+      ++playable;
+      CHECK(sky.category == "Unreleased");
+    }
+    CHECK(playable == 10);  // every entry of the list is in the catalog as "Unreleased"
   }
 
   // A variant the catalog doesn't list gets the plainest version of the same character (Core of
@@ -272,6 +328,75 @@ int main() {
     auto entries = ScanFigureCatalog(dir);
     CHECK(entries.size() == 1 && entries[0].display_name == "Bad Juju");
     fs::remove_all(dir);
+  }
+
+  // Spyro's Adventure's chase twins (Core of Light #195): each is made as a Spyro's Adventure core whose name is in
+  // the twin's, none is in the catalog or found by FindSkylander, and a file is one by its name and data.
+  {
+    CHECK(ChaseTwins().size() == 21);
+    for (const SkylanderInfo& twin : ChaseTwins()) {
+      const SkylanderInfo* base = ChaseTwinBase(twin);
+      CHECK(base != nullptr);
+      if (!base) continue;
+      CHECK(base->game == "Spyro's Adventure" && base->category == "Cores");
+      CHECK(twin.game == base->game && twin.category == "Chase Variants");
+      CHECK(twin.name.find(base->name) != std::string_view::npos);
+      // The menu puts a twin on its base's card by character name and element (FavouriteName, FigureElement).
+      CHECK(CharacterName(twin) == CharacterName(*base) && !CharacterName(twin).empty());
+      CHECK(FigureElement(twin) == FigureElement(*base));
+      CHECK(!IsChaseTwin(base) && IsChaseTwin(&twin));
+      CHECK(FindSkylander(twin.id, twin.variant) == base);
+      for (const SkylanderInfo& other : ChaseTwins()) CHECK(&other == &twin || other.name != twin.name);
+    }
+    const SkylanderInfo* chrome = ChaseTwinOfFile(L"Chrome Spyro.dump", 16, 0);
+    CHECK(chrome && chrome->name == "Chrome Spyro");
+    CHECK(ChaseTwinOfFile(L"chrome spyro (2).sky", 16, 0) == chrome);
+    CHECK(ChaseTwinOfFile(L"Chrome Spyro (x).dump", 16, 0) == nullptr);
+    CHECK(ChaseTwinOfFile(L"Spyro.dump", 16, 0) == nullptr);
+    CHECK(ChaseTwinOfFile(L"Chrome Spyro.dump", 16, 0x1206) == nullptr);  // another variant: not the SSA toy
+    CHECK(ChaseTwinOfFile(L"Chrome Spyro.dump", 32, 0) == nullptr);
+    // A real toy's copy renamed to its chase name, "<name> <uid>" (Core of Light #219).
+    CHECK(ChaseTwinOfFile(L"Chrome Spyro 44332211.dump", 16, 0) == chrome);
+    CHECK(ChaseTwinOfFile(L"chrome spyro 4433221a.dump", 16, 0) == chrome);
+    CHECK(ChaseTwinOfFile(L"Chrome Spyro 4433221.dump", 16, 0) == nullptr);   // seven digits: no uid
+    CHECK(ChaseTwinOfFile(L"Chrome Spyro 4433221G.dump", 16, 0) == nullptr);  // not hex
+    CHECK(ChaseTwinOfFile(L"Spyro 44332211.dump", 16, 0) == nullptr);
+    CHECK(ChaseTwinOfFile(L"Chrome Spyro 44332211 before.dump", 16, 0) == nullptr);
+    // Only the chase twins take the uid (no menu or toy makes a file-name twin's copy).
+    CHECK(ChaseTwinOfFile(L"Happy Birthday Ben Starcast 44332211.bin", 617, 20513) == nullptr);
+    CHECK(!IsChaseTwin(nullptr));
+    CHECK(!IsMadeChaseTwin(nullptr));
+    for (const SkylanderInfo& twin : ChaseTwins()) CHECK(IsMadeChaseTwin(&twin));
+  }
+
+  // The one-off toys known by a file's name (Core of Light #195): twins of the figure whose data they hold, on its
+  // card, found by a file's name and data only, and never among the twins menus make.
+  {
+    CHECK(FileNameTwins().size() == 1);
+    for (const SkylanderInfo& twin : FileNameTwins()) {
+      const SkylanderInfo* base = ChaseTwinBase(twin);
+      CHECK(base != nullptr);
+      if (!base) continue;
+      CHECK(base->name == "Clear Starcast" && twin.game == base->game);
+      CHECK(IsChaseTwin(&twin) && !IsChaseTwin(base));
+      CHECK(!IsMadeChaseTwin(&twin) && !IsMadeChaseTwin(base));  // Core of Light #215: no level 5 for these
+      CHECK(CharacterName(twin) == CharacterName(*base) && !CharacterName(twin).empty());
+      CHECK(FigureElement(twin) == FigureElement(*base));
+      for (const SkylanderInfo& chase : ChaseTwins()) CHECK(chase.name != twin.name);
+    }
+    const SkylanderInfo* ben = ChaseTwinOfFile(L"Happy Birthday Ben Starcast.bin", 617, 20513);
+    CHECK(ben && ben->name == "Happy Birthday Ben Starcast");
+    // The other name is the same toy: the same entry.
+    CHECK(ChaseTwinOfFile(L"birthday ben starcast (2).dump", 617, 20513) == ben);
+    // Spaces, dashes and apostrophes don't count; letters do.
+    CHECK(ChaseTwinOfFile(L"Happy-Birthday-Ben_Starcast.bin", 617, 20513) == ben);
+    CHECK(ChaseTwinOfFile(L"HappyBirthdayBen Starcast.sky", 617, 20513) == ben);
+    CHECK(ChaseTwinOfFile(L"Happy Birthday Ben Starcasts.bin", 617, 20513) == nullptr);
+    CHECK(ChaseTwinOfFile(L"Birthday Starcast.bin", 617, 20513) == nullptr);
+    // A chase twin still needs its catalog name as it is written (letters only would also take "ChromeSpyro").
+    CHECK(ChaseTwinOfFile(L"Chrome-Spyro.bin", 16, 0) == nullptr);
+    CHECK(ChaseTwinOfFile(L"Happy Birthday Ben Starcast.bin", 617, 20480) == nullptr);  // the plain Starcast's data
+    CHECK(ChaseTwinOfFile(L"Clear Starcast.bin", 617, 20513) == nullptr);              // the base's own name
   }
 
   return Finish("figure_catalog");

@@ -2,6 +2,8 @@
 #include "portal_rex/settings_menu.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <functional>
@@ -21,7 +23,9 @@
 #include <rex/ui/keybinds.h>
 #include <rex/ui/windowed_app_context.h>
 
+#include "portal/player_columns.h"
 #include "portal_rex/menu_draw.h"
+#include "portal_rex/portal_look.h"
 #include "portal_rex/portal_menu_input.h"
 
 namespace skylanders {
@@ -31,13 +35,18 @@ using namespace menu_draw;
 using rex::input::DeviceId;
 using Clock = std::chrono::steady_clock;
 
-// The games have two players. A third column holds the controllers that don't play (guest users
-// 2 and 3: a third controller, or one moved out of the way).
-constexpr uint32_t kPlayers = 2;
-constexpr uint32_t kColumns = kPlayers + 1;
-static_assert(kPlayers < rex::input::kMaxGuestUsers);
+// The games have two players (guest users 0 and 1). A last column holds the controllers that don't
+// play (guest user 2, the slot the games keep for nobody, and any other a controller isn't playing
+// in). With extra players (SetPlayerMenuExtraPlayers) their columns come before it: player 3 on guest
+// user 3, player 4 on guest user 2; with four players every guest user plays and that last column
+// goes (portal/player_columns.h).
+static_assert(rex::input::kMaxGuestUsers >= 4, "the columns use guest users 0..3");
+std::atomic<int> g_extra_players{0};
 
-uint32_t ColumnOf(uint32_t user) { return std::min(user, kPlayers); }
+portal::PlayerColumns Cols() { return portal::PlayerColumns{g_extra_players.load(std::memory_order_relaxed)}; }
+uint32_t Players() { return Cols().Players(); }
+uint32_t Columns() { return Cols().Columns(); }
+uint32_t ColumnOf(uint32_t user) { return Cols().ColumnOf(user); }
 
 bool g_german = false;
 
@@ -81,18 +90,21 @@ class PadState {
 };
 
 void Move(const menu_input::ConnectedDevice& device, int delta) {
-  const uint32_t column =
-      uint32_t((int(ColumnOf(device.user)) + int(kColumns) + delta) % int(kColumns));
-  uint32_t user = column;
-  if (column == kPlayers) {
-    // Out of the game: its own slot if that is one of the non-playing ones, else the first of them.
-    user = device.natural_user >= kPlayers ? device.natural_user : kPlayers;
-  }
+  const portal::PlayerColumns cols = Cols();
+  const uint32_t columns = cols.Columns();
+  const uint32_t column = uint32_t((int(cols.ColumnOf(device.user)) + int(columns) + delta) % int(columns));
+  // A player's guest user; out of the game, its own slot if that one doesn't play, else guest user 2.
+  const uint32_t user = cols.UserOfColumn(column, device.natural_user);
   // Back at its own slot, it follows the connection order again.
-  menu_input::SetDevicePlayer(
-      device.id, device.natural_user == user ? std::nullopt : std::optional<uint32_t>(user));
-  REXLOG_INFO("Player menu: {} plays as player {}", device.keyboard ? "keyboard" : device.name,
-              user + 1);
+  menu_input::SetDevicePlayer(device.id, device.natural_user == user ? std::nullopt : std::optional<uint32_t>(user),
+                              cols.ColumnOf(user) >= cols.Players());
+  // The column, not the guest user: with a third player, user 3 is the Player 3 column (code review 2026-12-05).
+  if (cols.ColumnOf(user) >= cols.Players()) {
+    REXLOG_INFO("Player menu: {} is not playing", device.keyboard ? "keyboard" : device.name);
+  } else {
+    REXLOG_INFO("Player menu: {} plays as player {}", device.keyboard ? "keyboard" : device.name,
+                cols.ColumnOf(user) + 1);
+  }
 }
 
 // A small controller (or keyboard) drawing for the device cards.
@@ -169,21 +181,18 @@ class PlayerMenuDialog final : public rex::ui::ImGuiDialog {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const int first_vertex = dl->VtxBuffer.Size;
     const float W = io.DisplaySize.x, H = io.DisplaySize.y;
-    dl->AddRectFilled({0, 0}, {W, H}, Rgba(6, 10, 30, 120));
-    const float pw = std::min(W * 0.84f, S(1500));
-    const ImVec2 p0{(W - pw) / 2, H * 0.14f}, p1{(W + pw) / 2, H * 0.86f};
-    DrawPanel(dl, p0, p1);
-    OutlinedLabel(dl, TitleFont(), S(46), {p0.x + S(38), p0.y + S(20)}, kGold,
-                  Tr("PLAYERS", "SPIELER"), S(2.5f));
-    Label(dl, BoldFont(), S(21), {p0.x + S(40), p0.y + S(84)}, kDim,
+    const MenuPage page = DrawMenuPage(dl, W, H, Tr("Players", "Spieler"), S(1500), 0.72f);
+    Label(dl, BoldFont(), S(21), {page.a.x + S(2), page.a.y - S(16)}, kDim,
           Tr("Each controller picks its player with left / right.",
              "Jeder Controller w\xC3\xA4hlt mit links / rechts seinen Spieler."));
-    DrawColumns(dl, {p0.x + S(38), p0.y + S(130)}, {p1.x - S(38), p1.y - S(86)}, devices);
-    float x = p0.x + S(38);
-    const float y = p1.y - S(54);
+    DrawColumns(dl, {page.a.x, page.a.y + S(30)}, {page.b.x, std::min(page.b.y, page.a.y + S(660))}, devices);
+    float x = page.hints.x;
+    const float y = page.hints.y;
+    const int first_hint = dl->VtxBuffer.Size;
     x += Hint(dl, {x, y}, "< / >", kHintGrey, Tr("Change player", "Spieler wechseln"), false);
     x += Hint(dl, {x, y}, "Y", kYellow, Tr("Connection order", "Verbindungsreihenfolge"), true, "R");
-    Hint(dl, {x, y}, "A", kAcceptGreen, Tr("Done", "Fertig"), true, "Enter");
+    x += Hint(dl, {x, y}, "A", kAcceptGreen, Tr("Done", "Fertig"), true, "Enter");
+    CentreHints(dl, page, first_hint, x);
     FadeVertices(dl, first_vertex,
                  std::chrono::duration<float>(Clock::now() - open_time_).count() / 0.15f);
     ImGui::End();
@@ -195,7 +204,7 @@ class PlayerMenuDialog final : public rex::ui::ImGuiDialog {
     bool close = false, reset = false;
     std::vector<std::pair<const menu_input::ConnectedDevice*, int>> moves;
     for (const menu_input::ConnectedDevice& device : devices) {
-      if (!device.pollable) continue;
+      if (!device.pollable || device.guest) continue;  // the co-op guest steers none of the host's screens
       const auto pad = menu_input::ReadPad(device.id);
       if (!pad) continue;
       released = released && PadState::Released(*pad);
@@ -233,10 +242,11 @@ class PlayerMenuDialog final : public rex::ui::ImGuiDialog {
   void DrawColumns(ImDrawList* dl, ImVec2 a, ImVec2 b,
                    const std::vector<menu_input::ConnectedDevice>& devices) {
     const float gap = S(18);
-    const float col_w = (b.x - a.x - gap * (kColumns - 1)) / kColumns;
-    for (uint32_t column = 0; column < kColumns; ++column) {
+    const uint32_t columns = Columns();
+    const float col_w = (b.x - a.x - gap * float(columns - 1)) / float(columns);
+    for (uint32_t column = 0; column < columns; ++column) {
       const ImVec2 c0{a.x + column * (col_w + gap), a.y}, c1{c0.x + col_w, b.y};
-      const bool playing = column < kPlayers;
+      const bool playing = column < Players();
       dl->AddRectFilled(c0, c1, Rgba(255, 255, 255, playing ? 14 : 8), S(18));
       // Header in the player's colour.
       const ImVec2 h1{c1.x, c0.y + S(56)};
@@ -328,6 +338,38 @@ void RegisterPlayerMenu(rex::ui::ImGuiDrawer* drawer, rex::ui::WindowedAppContex
 
 void ShutdownPlayerMenu() { g_menu.reset(); }
 
+void SetPlayerMenuExtraPlayers(int extras) {
+  g_extra_players.store(std::clamp(extras, 0, 2), std::memory_order_relaxed);
+  // The controllers in connection order: the third one is player 3 (Core of Light #183).
+  const portal::PlayerColumns cols{std::clamp(extras, 0, 2)};
+  std::array<uint32_t, rex::input::kMaxGuestUsers> users{};
+  for (uint32_t slot = 0; slot < users.size(); ++slot) users[slot] = cols.UserOfSlot(slot);
+  menu_input::SetSlotUsers(users);
+}
+
+void SetPlayerMenuThirdPlayer(bool on) {
+  // A game that set four players and then this (code review 2026-12-09) keeps them.
+  if (on && g_extra_players.load(std::memory_order_relaxed) == 2) return;
+  SetPlayerMenuExtraPlayers(on ? 1 : 0);
+}
+
+bool UserPlays(uint32_t user) {
+  const portal::PlayerColumns cols = Cols();
+  return cols.ColumnOf(user) < cols.Players();
+}
+
+bool SilentForGame(uint32_t user, bool put_there, bool other_plays) {
+  return Cols().SilentForGame(user, put_there, other_plays);
+}
+
+uint32_t GuestPlaceOfUser(uint32_t user, uint32_t taken) { return Cols().GuestPlace(user, taken); }
+
+uint32_t PlayerIndexOfUser(uint32_t user) {
+  const portal::PlayerColumns cols = Cols();
+  const uint32_t column = cols.ColumnOf(user);
+  return column < cols.Players() ? column : user;
+}
+
 Setting PlayerMenuSetting() {
   Setting s;
   s.en = "Open the player menu";
@@ -338,6 +380,49 @@ Setting PlayerMenuSetting() {
       "Tastatur).";
   s.action = [] { OpenPlayerMenu(); };
   return s;
+}
+
+void AddSwapWheelSettings(SettingsPage& page) {
+  Setting button{
+      "portal_swap_wheel_buttons", "Swap wheel", "Tauschrad",
+      "Hold the button and a wheel with eight Skylanders comes up: point at one with the right stick and let go, and "
+      "it takes the place of yours. The others play on. Pinned Skylanders (R3 under Recent in the portal menu) keep "
+      "their place, the rest are the ones you played last.\n"
+      "\n"
+      "The game no longer sees the button you choose here.",
+      "Halte die Taste, und ein Rad mit acht Skylandern erscheint: Zeig mit dem rechten Stick auf einen und lass "
+      "los, dann kommt er anstelle von deinem aufs Portal. Die anderen spielen weiter. Angepinnte Skylander (R3 "
+      "unter Zuletzt im Portal-Men\xC3\xBC) behalten ihren Platz, der Rest sind die zuletzt gespielten.\n"
+      "\n"
+      "Das Spiel sieht die Taste, die du hier w\xC3\xA4hlst, nicht mehr.",
+      {{"", "Off", "Aus"},
+       {"lb", "LB", "LB"},
+       {"rb", "RB", "RB"},
+       {"ls", "L3 (press the left stick)", "L3 (linken Stick dr\xC3\xBC" "cken)"},
+       {"rs", "R3 (press the right stick and tilt it)", "R3 (rechten Stick dr\xC3\xBC" "cken und neigen)"}}};
+  button.buttons = true;
+  page.settings.push_back(std::move(button));
+  page.settings.push_back(
+      {"portal_swap_wheel_place", "Swap wheel position", "Position des Tauschrads",
+       "Above your Skylander, or at your health bar. If the game doesn't say where your Skylander is, the health "
+       "bar is used.",
+       "\xC3\x9C" "ber deinem Skylander oder an deiner Lebensleiste. Wo das Spiel nicht sagt, wo dein Skylander ist, "
+       "erscheint es an der Lebensleiste.",
+       {{"skylander", "Above the Skylander", "\xC3\x9C" "ber dem Skylander"},
+        {"bar", "Health bar", "Lebensleiste"}}});
+  page.settings.push_back(
+      {"portal_swap_row", "Swap preview", "Tausch-Vorschau",
+       "Three Skylanders you can swap to, small above your health bar.",
+       "Drei Skylander zum Wechseln, klein \xC3\xBC" "ber deiner Lebensleiste.",
+       {{"", "Off", "Aus"},
+        {"swap", "After a swap", "Nach einem Wechsel"},
+        {"always", "Always", "Immer"}}});
+  page.settings.push_back(
+      {"portal_swap_row_from", "Preview shows", "Vorschau zeigt",
+       "The ones you played last, or the ones you pinned yourself: R3 under Recent in the portal menu.",
+       "Die zuletzt gespielten oder die, die du selbst angepinnt hast: R3 unter Zuletzt im Portal-Men\xC3\xBC.",
+       {{"recent", "Recently played", "Zuletzt gespielt"},
+        {"pinned", "Pinned", "Angepinnte"}}});
 }
 
 }  // namespace skylanders

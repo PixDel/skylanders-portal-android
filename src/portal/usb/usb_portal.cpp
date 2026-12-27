@@ -139,7 +139,17 @@ UsbPortal::UsbPortal() : traffic_("usb", [](const std::string& line) { REXLOG_IN
   if (list_devices) LogPortalDrivers();
 #endif
   if (hid_init() != 0) return;
+  // Taken before the open: two games on one HID portal would write to the same toy by turns (portal_claim.h). Only the
+  // third refusal in a row is worth a line: another game that looks for a portal has the claim for a moment, too.
+  static std::atomic<int> refused{0};
+  const bool ours = claim_.Take();
+  if (ours) {
+    refused.store(0);
+  } else if (refused.fetch_add(1) == 2) {
+    REXLOG_WARN("Portal (usb): another game is using the real portal; this one leaves it alone until that one is closed");
+  }
   for (const auto& [vendor_id, product_id] : kKnownPortals) {
+    if (!ours) break;
     device_ = hid_open(vendor_id, product_id, nullptr);
     if (device_ != nullptr) {
       vendor_id_ = vendor_id;
@@ -147,6 +157,7 @@ UsbPortal::UsbPortal() : traffic_("usb", [](const std::string& line) { REXLOG_IN
       break;
     }
   }
+  if (device_ == nullptr) claim_.Release();
   // No HID portal: a PS3 / Wii / Wii U one may have the WinUSB driver instead (Zadig, for Dolphin's or
   // Cemu's passthrough; Device Manager calls it "Spyro Porta" then, Core of Light #58).
   if (device_ == nullptr) {
@@ -184,6 +195,11 @@ UsbPortal::~UsbPortal() {
   if (audio_thread_.joinable()) audio_thread_.join();
   if (audio_device_ != nullptr) hid_close(audio_device_);
   if (device_ != nullptr) hid_close(device_);
+}
+
+void UsbPortal::CloseDevice() {
+  if (winusb_) winusb_->Close();
+  claim_.Release();
 }
 
 void UsbPortal::SendRaw(const Report& report) {
@@ -289,6 +305,7 @@ void UsbPortal::Write(const Report& report) {
   // reaching real hardware (see DumpFigure's comment).
   if (dumping_slot_.load() >= 0) return;
   if (IsOpen()) traffic_.OnCommand(report);
+  if (report[0] == 'M') speaker_switch_.Sent(report, std::chrono::steady_clock::now());
   if (report[0] == 'C' || report[0] == 'J' || report[0] == 'L') {
     const std::pair<uint8_t, uint8_t> light{report[0], report[0] == 'C' ? 0 : report[1]};
     auto it = std::find(lights_used_.begin(), lights_used_.end(), light);
@@ -422,9 +439,19 @@ Report UsbPortal::Read() {
   } else {
     return report;  // nothing queued
   }
+  if (report[0] == 0x4D) speaker_switch_.Answer();
   ObserveReply(report);
   traffic_.OnReply(report);
   return report;
+}
+
+void UsbPortal::RepeatSpeakerSwitch() {
+  std::lock_guard<std::mutex> lock(io_mutex_);
+  if (dumping_slot_.load() >= 0) return;
+  if (const std::optional<Report> again = speaker_switch_.Again(std::chrono::steady_clock::now())) {
+    traffic_.OnCommand(*again);
+    SendRaw(*again);
+  }
 }
 
 bool UsbPortal::FigurePresent() const {
@@ -581,7 +608,7 @@ std::optional<FigureData> UsbPortal::CachedFigureData(int slot) const {
 
 void UsbPortal::WriteAudio(std::span<const int16_t> pcm) {
   if (!IsOpen()) return;
-  if (SpeakerGaveUp()) return;
+  if (SpeakerGaveUp() || !SpeakerAnswered()) return;
   std::call_once(audio_thread_started_,
                  [this] { audio_thread_ = std::thread([this] { AudioWriterLoop(); }); });
   // Never blocks the game thread: full packets go to the writer thread's bounded queue.
@@ -740,6 +767,24 @@ void SleepUntilPrecise(std::chrono::steady_clock::time_point when) {
 // 30 ms passed), those go out at once to fill the portal's buffer, then one packet each 4 ms; a gap
 // in the game's stream longer than the lead restarts the clock (Core of Light #67: a HID Traptanium
 // portal that stutters; the game's own stream is real time, 7.5 ms frames up to ~12 ms apart).
+// The queue drops its oldest packets when the portal takes them slower than the game sends (a full 256 ms): the
+// start of a sound is lost and its end heard. Said in the log, at most every 5 s (Core of Light #153: on the HID
+// driver each trap's first line, which plays while the trap is still being read, was heard only at its end).
+// now_or_never: a sound ended, the thread sits idle or stops: what wasn't said yet is said regardless of the 5 s
+// (else a sound's last drops would wait for the next sound, or never come).
+void UsbPortal::NoteDroppedAudio(bool now_or_never) {
+  const size_t dropped = audio_queue_.Dropped();
+  if (dropped == audio_dropped_logged_) return;
+  const auto now = std::chrono::steady_clock::now();
+  if (!now_or_never && now < audio_drop_log_next_) return;
+  REXLOG_WARN("Portal: {} speaker packets ({} ms of sound) dropped, the portal took them slower than they came ({} "
+              "in all, {})", dropped - audio_dropped_logged_,
+              (dropped - audio_dropped_logged_) * 1000 * kAudioSamplesPerPacket / kAudioSampleRate, dropped,
+              winusb_ ? "WinUSB" : (audio_device_ != nullptr ? "HID, own handle" : "HID, shared handle"));
+  audio_dropped_logged_ = dropped;
+  audio_drop_log_next_ = now + std::chrono::seconds(5);
+}
+
 void UsbPortal::AudioWriterLoop() {
   OpenAudioHandle();
   using Clock = std::chrono::steady_clock;
@@ -752,6 +797,7 @@ void UsbPortal::AudioWriterLoop() {
       // Wait for the sound's first packets to collect.
       auto first = audio_queue_.PopWait(std::chrono::milliseconds(500));
       if (!first) {
+        NoteDroppedAudio(true);
         if (audio_stopping_.load()) return;
         continue;
       }
@@ -775,6 +821,7 @@ void UsbPortal::AudioWriterLoop() {
     const auto wait = lead > 0 ? std::chrono::milliseconds(4 * lead + 8) : std::chrono::milliseconds(500);
     auto packet = audio_queue_.PopWait(wait);
     if (!packet) {
+      NoteDroppedAudio(true);  // a sound ended (or the thread stops): what it lost
       if (audio_stopping_.load()) return;
       playing = false;
       continue;
@@ -788,6 +835,7 @@ void UsbPortal::AudioWriterLoop() {
       next += kPacketTime;
     }
     WriteAudioPacket(*packet);
+    NoteDroppedAudio();
   }
 }
 

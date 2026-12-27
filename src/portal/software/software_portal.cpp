@@ -22,14 +22,14 @@ Report MakeReport(std::initializer_list<uint8_t> bytes) {
 namespace {
 struct WriteEvent {
   int slot;
-  FigureData data;
+  WrittenFigure data;
   std::optional<std::filesystem::path> source;
 };
 }  // namespace
 
 void SoftwarePortal::Write(const Report& in) {
   std::optional<WriteEvent> written;
-  std::function<void(int, const FigureData&, const std::optional<std::filesystem::path>&)> callback;
+  std::function<void(int, const WrittenFigure&, const std::optional<std::filesystem::path>&)> callback;
   {
     std::lock_guard<std::mutex> lock(mu_);
     switch (in[0]) {
@@ -43,10 +43,7 @@ void SoftwarePortal::Write(const Report& in) {
           // 'A 01' about every 10 seconds while it is already active; announcing again then made
           // every figure look taken off and put straight back.
           for (Slot& s : slots_) {
-            if (s.present) {
-              s.state = SlotState::kAdded;
-              s.reports_left = kAddedReports;
-            }
+            if (s.present) AnnounceLocked(s);
           }
         } else if (!activate) {
           for (Slot& s : slots_) {
@@ -72,8 +69,9 @@ void SoftwarePortal::Write(const Report& in) {
         const uint8_t slot = in[1] & 0x0F;
         const uint8_t block = in[2];
         Report out = MakeReport({0x51, slot, block});
-        const Slot& s = slots_[slot];
+        Slot& s = slots_[slot];
         if (s.present && block < kBlockCount) {
+          if (!s.read_at) s.read_at = std::chrono::steady_clock::now();
           if (s.loading && !s.known.test(block)) {
             // Not read from the real toy yet: the reply waits for it (FillBlock).
             replies_.push_back({out, slot, block, std::chrono::steady_clock::now()});
@@ -95,6 +93,7 @@ void SoftwarePortal::Write(const Report& in) {
         Slot& s = slots_[slot];
         if (s.present && block < kBlockCount) {
           out[1] |= 0x10;
+          s.written_at = std::chrono::steady_clock::now();
           std::copy_n(in.begin() + 3, kBlockSize, s.data.begin() + block * kBlockSize);
           if (research_log_) {
             research_log_("write", slot, block, &s.data[block * kBlockSize], kBlockSize);
@@ -105,7 +104,8 @@ void SoftwarePortal::Write(const Report& in) {
             AnswerWaitsLocked(slot, block);
           }
           // A loading copy's writes aren't saved: its file gets the whole copy (FinishLoading).
-          written = WriteEvent{static_cast<int>(slot), s.data,
+          written = WriteEvent{static_cast<int>(slot),
+                               WrittenFigure{s.data, s.loading ? s.known : std::bitset<kBlockCount>{}.set()},
                                s.loading ? std::optional<std::filesystem::path>{} : s.source};
         }
         replies_.push_back({out});
@@ -119,8 +119,23 @@ void SoftwarePortal::Write(const Report& in) {
     // Copy the callback out while still locked; invoke it after unlocking below, since it may do
     // file I/O and must never run with the portal's lock held.
     if (written) callback = on_write_;
+    if (written && callback && written->source) saving_.push_back(*written->source);
   }
-  if (written && callback) callback(written->slot, written->data, written->source);
+  if (!written || !callback) return;
+  callback(written->slot, written->data, written->source);
+  if (!written->source) return;
+  std::lock_guard<std::mutex> lock(mu_);
+  if (const auto it = std::find(saving_.begin(), saving_.end(), *written->source); it != saving_.end()) saving_.erase(it);
+}
+
+std::vector<std::filesystem::path> SoftwarePortal::FilesInUse() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  std::vector<std::filesystem::path> files = saving_;
+  for (const Slot& s : slots_) {
+    if (s.present && s.source) files.push_back(*s.source);
+    if (s.swap_pending && s.next_source) files.push_back(*s.next_source);
+  }
+  return files;
 }
 
 Report SoftwarePortal::Read() {
@@ -187,17 +202,24 @@ Report SoftwarePortal::StatusReportLocked() {
   return r;
 }
 
+void SoftwarePortal::AnnounceLocked(Slot& s) {
+  s.state = SlotState::kAdded;
+  s.reports_left = kAddedReports;
+  s.added_at = std::chrono::steady_clock::now();
+  s.read_at.reset();
+}
+
 void SoftwarePortal::ApplySwapLocked(Slot& s) {
   EndLoadingLocked(static_cast<int>(&s - slots_.data()));
   s.swap_pending = false;
   s.present = true;
+  s.written_at.reset();
   s.data = s.next_data;
   s.source = std::move(s.next_source);
   s.next_data = FigureData{};
   s.next_source.reset();
   if (active_) {
-    s.state = SlotState::kAdded;
-    s.reports_left = kAddedReports;
+    AnnounceLocked(s);
   } else {
     s.state = SlotState::kEmpty;
   }
@@ -261,6 +283,14 @@ bool SoftwarePortal::IsLoading(int slot) const {
   return slots_[slot].present && slots_[slot].loading;
 }
 
+std::optional<WrittenFigure> SoftwarePortal::Loading(int slot) const {
+  if (slot < 0 || slot >= kMaxFigures) return std::nullopt;
+  std::lock_guard<std::mutex> lock(mu_);
+  const Slot& s = slots_[slot];
+  if (!s.present || !s.loading) return std::nullopt;
+  return WrittenFigure{s.data, s.known};
+}
+
 bool SoftwarePortal::FinishLoading(int slot, const FigureData& saved) {
   if (slot < 0 || slot >= kMaxFigures) return false;
   std::lock_guard<std::mutex> lock(mu_);
@@ -297,11 +327,11 @@ bool SoftwarePortal::PlaceLocked(int slot, const FigureData& data, std::optional
   s.swap_pending = false;
   s.next_source.reset();
   s.present = true;
+  s.written_at.reset();
   s.data = data;
   s.source = std::move(source);
   if (active_) {
-    s.state = SlotState::kAdded;
-    s.reports_left = kAddedReports;
+    AnnounceLocked(s);
   } else {
     s.state = SlotState::kEmpty;  // shown as added once the game activates the portal
   }
@@ -330,8 +360,20 @@ bool SoftwarePortal::HasFigure(int slot) const {
   return slots_[slot].present;
 }
 
+bool SoftwarePortal::FiguresSettled(std::chrono::milliseconds after_read, std::chrono::milliseconds unread_limit,
+                                    std::chrono::steady_clock::time_point now) const {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (!active_) return false;  // nobody watches: what is on now is announced all at once later
+  for (const Slot& s : slots_) {
+    if (s.swap_pending) return false;
+    if (!s.present) continue;
+    if (s.read_at ? now - *s.read_at < after_read : now - s.added_at < unread_limit) return false;
+  }
+  return true;
+}
+
 void SoftwarePortal::SetWriteCallback(
-    std::function<void(int, const FigureData&, const std::optional<std::filesystem::path>&)>
+    std::function<void(int, const WrittenFigure&, const std::optional<std::filesystem::path>&)>
         callback) {
   std::lock_guard<std::mutex> lock(mu_);
   on_write_ = std::move(callback);
@@ -343,11 +385,26 @@ void SoftwarePortal::SetResearchLogCallback(
   research_log_ = std::move(callback);
 }
 
+bool SoftwarePortal::FigureOnFor(int slot, std::chrono::milliseconds time,
+                                 std::chrono::steady_clock::time_point now) const {
+  if (slot < 0 || slot >= kMaxFigures) return false;
+  std::lock_guard<std::mutex> lock(mu_);
+  const Slot& s = slots_[slot];
+  return s.present && !s.swap_pending && now - s.added_at >= time;
+}
+
 std::optional<FigureData> SoftwarePortal::Figure(int slot) const {
   if (slot < 0 || slot >= kMaxFigures) return std::nullopt;
   std::lock_guard<std::mutex> lock(mu_);
   if (!slots_[slot].present) return std::nullopt;
   return slots_[slot].data;
+}
+
+std::optional<std::chrono::steady_clock::time_point> SoftwarePortal::LastWrite(int slot) const {
+  if (slot < 0 || slot >= kMaxFigures) return std::nullopt;
+  std::lock_guard<std::mutex> lock(mu_);
+  if (!slots_[slot].present) return std::nullopt;
+  return slots_[slot].written_at;
 }
 
 std::optional<std::filesystem::path> SoftwarePortal::Source(int slot) const {

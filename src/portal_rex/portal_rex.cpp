@@ -15,6 +15,7 @@
 #include <fstream>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -27,9 +28,15 @@
 #include <rex/runtime.h>
 
 #include "portal/data_folder.h"
+#include "portal/edited_figures.h"
 #include "portal/figure_catalog.h"
 #include "portal/figure_file.h"
 #include "portal/figure_stats.h"
+#include "portal_rex/achievements_ui.h"
+#include "portal_rex/closing.h"
+#include "portal_rex/network_figures.h"
+#include "portal_rex/shared_progress_play.h"
+#include "portal_rex/one_copy_guard.h"
 #include "portal_rex/settings_menu.h"
 #include "portal_rex/settings_schema.h"
 #include "portal/hybrid/real_portal_bridge.h"
@@ -56,6 +63,15 @@ REXCVAR_DEFINE_STRING(portal_audio, "auto", "Portal",
                       "speakers with the menu and in hybrid mode), 'pc' (always the PC's speakers, "
                       "also with a real portal in usb mode) or 'off'")
     .allowed({"auto", "pc", "off"});
+// Core of Light #153: a Trap Team portal's trap light. On an Xbox 360 it is on while the villain talks and dark otherwise:
+// the game sets it white once and lets the portal light it by the sound ('V', RealPortalBridge::OnLightModulation). The
+// Wii U and Xbox One versions fade it in and out and also flash it when the villain is summoned; 'wiiu' does that with
+// the voice and the 360 game's own side light flashes (RealPortalBridge, hybrid mode).
+REXCVAR_DEFINE_STRING(portal_trap_light, "x360", "Portal",
+                      "A real Trap Team portal's trap light (Automatic mode): 'x360' on while the villain "
+                      "talks, as on an Xbox 360, 'wiiu' fading in and out with his voice and flashing when he is "
+                      "summoned, as on the Wii U and Xbox One")
+    .allowed({"x360", "wiiu"});
 REXCVAR_DEFINE_DOUBLE(portal_speaker_volume, 1.0, "Portal",
                       "Volume of the portal speaker audio, 0.0 to 1.0: on the PC's speakers (taken when "
                       "the game starts) and on a real HID portal's own speaker (at once)");
@@ -80,7 +96,7 @@ REXCVAR_DEFINE_STRING(portal_figure, "", "Portal",
 REXCVAR_DEFINE_STRING(portal_figures_dir, "", "Portal",
                       "Folder to search for .dump figure files for the in-game figure picker "
                       "(F6). Searched recursively; only used by the overlay.");
-// F4 > Extras > Full gold (each game's ExtrasPage, FullGoldCheatSetting): a cheat, so it holds the
+// F4 > Extras > Max gold (each game's ExtrasPage, FullGoldCheatSetting): a cheat, so it holds the
 // achievement unlocks while on. Applied in PlaceFigureFromFile, see FillGold there.
 REXCVAR_DEFINE_BOOL(cheat_full_gold, false, "Extras",
                     "Every Skylander put on the emulated portal from a figure file comes with full "
@@ -96,6 +112,12 @@ std::atomic<skylanders::portal::UsbPortal*> g_usb_portal{nullptr};
 std::atomic<skylanders::portal::Xbox360Portal*> g_xbox360{nullptr};
 // The hybrid bridge has a real portal of either kind (RealPortalConnected).
 std::atomic<bool> g_bridge_has_real{false};
+// Before a mode change or the end of the game: a save area on its way to a toy gets this long. A whole one takes about
+// half a second; longer only while the portal keeps refusing a block.
+constexpr std::chrono::milliseconds kToySaveLimit{3000};
+// Closing the window goes on a little longer while the portal still takes block after block: a trap's whole half has up to
+// 21 of them, and the real one measured needs 0.13 s for each (2026-12-24), a slower one runs over the three seconds.
+constexpr std::chrono::milliseconds kToySaveLongest{7000};
 
 // The game's last ready ('R') and activate ('A') commands, whichever portal they went to. A portal
 // made by a live portal_mode switch starts switched off, and the game, which set its portal up long
@@ -105,11 +127,13 @@ std::atomic<bool> g_bridge_has_real{false};
 std::mutex g_game_setup_mutex;
 std::optional<skylanders::portal::Report> g_game_ready;     // guarded by g_game_setup_mutex
 std::optional<skylanders::portal::Report> g_game_activate;  // guarded by g_game_setup_mutex
+// And its last speaker switch ('M'): a real portal gets no sound before it has answered one (UsbHotPlugPortal).
+std::optional<skylanders::portal::Report> g_game_speaker;  // guarded by g_game_setup_mutex
 
-// Keeps an R or A of the game's (a command frame: 0B 14, then the report).
+// Keeps an R, A or M of the game's (a command frame: 0B 14, then the report).
 void NoteGameSetup(std::span<const uint8_t> buffer) {
   if (buffer.size() < 3 || buffer[0] != skylanders::portal::kFrameHeader0 ||
-      buffer[1] != skylanders::portal::kFrameHeader1 || (buffer[2] != 'R' && buffer[2] != 'A')) {
+      buffer[1] != skylanders::portal::kFrameHeader1 || (buffer[2] != 'R' && buffer[2] != 'A' && buffer[2] != 'M')) {
     return;
   }
   std::array<uint8_t, skylanders::portal::kFrameSize> frame{};
@@ -117,16 +141,17 @@ void NoteGameSetup(std::span<const uint8_t> buffer) {
   const std::optional<skylanders::portal::Report> report = skylanders::portal::ReportFromFrame(frame.data());
   if (!report) return;
   std::lock_guard<std::mutex> lock(g_game_setup_mutex);
-  ((*report)[0] == 'R' ? g_game_ready : g_game_activate) = *report;
+  ((*report)[0] == 'R' ? g_game_ready : (*report)[0] == 'A' ? g_game_activate : g_game_speaker) = *report;
 }
 
 struct GameSetup {
   std::optional<skylanders::portal::Report> ready;
   std::optional<skylanders::portal::Report> activate;
+  std::optional<skylanders::portal::Report> speaker;
 };
 GameSetup LastGameSetup() {
   std::lock_guard<std::mutex> lock(g_game_setup_mutex);
-  return {g_game_ready, g_game_activate};
+  return {g_game_ready, g_game_activate, g_game_speaker};
 }
 
 // Set once a game hook has sent clean speaker PCM (SubmitSpeakerPcm).
@@ -180,6 +205,18 @@ void WritePortalAudioAtVolume(skylanders::portal::PortalDevice& portal, std::spa
 // the game's speaker sound to the real portal when it has a speaker. True when it took the sound.
 bool RouteHybridSpeakerPcm(std::span<const int16_t> pcm);
 bool RouteHybridSpeakerFrame(std::span<const uint8_t> frame);
+// Whether portal_trap_light = wiiu needs the voice now, and a decoded piece of it for that.
+bool HybridTrapLightFollowsVoice();
+void HybridVoice(std::span<const int16_t> pcm);
+
+// Hears the voice in the speaker frames that go to a real Xbox 360 portal as they are (HybridVoice); plays nothing.
+class VoiceEar final : public skylanders::portal::PortalDevice {
+ public:
+  void Write(const skylanders::portal::Report& report) override { (void)report; }
+  void WriteAudio(std::span<const int16_t> pcm) override { HybridVoice(pcm); }
+  skylanders::portal::Report Read() override { return skylanders::portal::Report{}; }
+};
+VoiceEar g_voice_ear;
 
 // Forwards the game's XamInputNonControllerGetRaw/SetRaw(Ex) calls (through the SDK's handler
 // hook) to whichever portal is active right now. g_portal is re-read on every call, so a live
@@ -217,6 +254,10 @@ class XamPortalHandler final : public rex::kernel::xam::NonControllerHandler {
     // Hybrid mode with a real Xbox 360 portal that has a speaker (portal_audio "auto"): the game's
     // speaker frames go to it as they are (TrapTeamRecomp #22), as in usb mode, not to the PC.
     if (buffer.size() > 2 && buffer[0] == 0x0B && buffer[1] == 0x17 && RouteHybridSpeakerFrame(buffer)) {
+      // Decoded only for portal_trap_light = wiiu: without it the light had just the game's side light steps to go by,
+      // and those come in the last third of a second of a line, so it came on after the talking (Core of Light #153, an
+      // Xbox 360 portal).
+      if (HybridTrapLightFollowsVoice()) bridge_.Write(&g_voice_ear, buffer);
       return skylanders::portal::kXamSuccess;
     }
     // With clean PCM from a game hook, the software portal plays that instead of the encoded
@@ -291,7 +332,7 @@ class XamPortalHandler final : public rex::kernel::xam::NonControllerHandler {
     skylanders::portal::Xbox360Portal* x360 = g_xbox360.load();
     if (x360 && x360->SeemsDisconnected()) {
       REXLOG_WARN("Portal: the Xbox 360 portal appears to have been disconnected; will keep retrying");
-      g_xbox360.store(nullptr);
+      if (g_xbox360.compare_exchange_strong(x360, nullptr)) x360->Close();  // else it can't be opened again (#277)
       return nullptr;
     }
     return x360;
@@ -416,6 +457,40 @@ skylanders::portal::UsbPortal* SetUpUsbPortal() {
   return nullptr;
 }
 
+// The USB portal in use is given up (unplugged, or another mode takes over): never freed, but it lets go of
+// the device, so the next one can open it (Core of Light #277).
+void DropUsbPortal() {
+  if (skylanders::portal::UsbPortal* usb = g_usb_portal.exchange(nullptr)) usb->CloseDevice();
+}
+
+// Goes up with every switch of the portal mode. The game's thread (UsbHotPlugPortal) and the hybrid mode's look for a
+// portal by themselves and may still do so when the mode changes: without this one of them opened the portal the switch
+// had just closed, and the new mode couldn't (or the game went on talking to it, past the new mode; review 2026-12-22).
+// So each opens one only while its own number is the current one, and holds the lock from that look until the portal is
+// published; SwitchPortalMode raises the number and closes what is there under the same lock.
+std::atomic<uint32_t> g_mode_generation{0};
+std::mutex g_open_mutex;
+
+// Takes `usb` off as the portal in use, unless another one is by now.
+void WithdrawUsbPortal(skylanders::portal::UsbPortal* usb) { g_usb_portal.compare_exchange_strong(usb, nullptr); }
+
+// How long to wait before looking for a portal again: a second, but twice as long each time when the last one failed
+// within ten seconds of its opening, up to half a minute. One that answers and fails in turns would else come and go
+// in the game every second or so, with new lines in the log each time.
+class RetryWait {
+ public:
+  void Opened() { opened_ = std::chrono::steady_clock::now(); }
+  void Failed() {
+    const bool soon = std::chrono::steady_clock::now() - opened_ < std::chrono::seconds(10);
+    wait_ = soon ? std::min(wait_ * 2, std::chrono::seconds(30)) : std::chrono::seconds(1);
+  }
+  std::chrono::seconds get() const { return wait_; }
+
+ private:
+  std::chrono::steady_clock::time_point opened_{};
+  std::chrono::seconds wait_{1};
+};
+
 // The USB side of a live switch: on top of the same announce dance TransitioningPortal does, this
 // one also owns hot-plug recovery. A device that was never found yet (portal_mode set to "usb"
 // before anything was plugged in) and a device that was working and got unplugged look the same
@@ -426,7 +501,7 @@ skylanders::portal::UsbPortal* SetUpUsbPortal() {
 // frees those), so g_usb_portal only ever points at a real, currently-connected device or null.
 class UsbHotPlugPortal final : public skylanders::portal::PortalDevice {
  public:
-  // `setup`: the game's R and A from before a live switch (LastGameSetup), sent as for a portal
+  // `setup`: the game's R, A and M from before a live switch (LastGameSetup), sent as for a portal
   // plugged back in.
   explicit UsbHotPlugPortal(const GameSetup& setup = {}) {
     if (setup.ready) {
@@ -437,6 +512,7 @@ class UsbHotPlugPortal final : public skylanders::portal::PortalDevice {
       last_activate_ = *setup.activate;
       have_activate_ = true;
     }
+    last_speaker_ = setup.speaker;
     TryConnect();
   }
 
@@ -449,6 +525,9 @@ class UsbHotPlugPortal final : public skylanders::portal::PortalDevice {
     } else if (report[0] == 'A') {
       last_activate_ = report;
       have_activate_ = true;
+    } else if (report[0] == 'M') {
+      last_speaker_ = report;
+      hide_speaker_reply_ = false;  // the game waits for this one's answer
     }
     if (current_) current_->Write(report);
   }
@@ -459,8 +538,9 @@ class UsbHotPlugPortal final : public skylanders::portal::PortalDevice {
       // On the PC's speakers instead of the portal's (Core of Light #67), with or without a portal.
       g_pc_speaker.WriteAudio(pcm);
     } else if (current_ && audio != "off") {
-      if (current_->SpeakerGaveUp()) {
-        // The portal's speaker took no sound (Core of Light #102): the PC's speakers play it instead.
+      if (current_->SpeakerGaveUp() || !current_->SpeakerAnswered()) {
+        // The portal's speaker took no sound (Core of Light #102), or it hasn't said yet that it has one (a portal from
+        // before Trap Team never does): the PC's speakers play it instead.
         g_pc_speaker.WriteAudio(pcm);
       } else {
         // portal_speaker_volume for the portal's own speaker too (Core of Light #67).
@@ -481,6 +561,7 @@ class UsbHotPlugPortal final : public skylanders::portal::PortalDevice {
       empty[6] = 1;
       return empty;
     }
+    current_->RepeatSpeakerSwitch();
     skylanders::portal::Report report = current_->Read();
     // The answers to the commands replayed for a portal plugged back in aren't the game's: R's,
     // then A's (sent once R is answered, as the game does it). Within a second only, so an answer the
@@ -488,6 +569,7 @@ class UsbHotPlugPortal final : public skylanders::portal::PortalDevice {
     const auto now = std::chrono::steady_clock::now();
     if (hide_ready_reply_ && now - replayed_at_ > std::chrono::seconds(1)) hide_ready_reply_ = false;
     if (hide_activate_reply_ && now - replayed_at_ > std::chrono::seconds(1)) hide_activate_reply_ = false;
+    if (hide_speaker_reply_ && now - replayed_at_ > std::chrono::seconds(1)) hide_speaker_reply_ = false;
     if (hide_ready_reply_ && report[0] == 'R') {
       hide_ready_reply_ = false;
       if (have_activate_) {
@@ -499,6 +581,15 @@ class UsbHotPlugPortal final : public skylanders::portal::PortalDevice {
     }
     if (hide_activate_reply_ && report[0] == 'A') {
       hide_activate_reply_ = false;
+      if (last_speaker_) {
+        current_->Write(*last_speaker_);
+        hide_speaker_reply_ = true;
+        replayed_at_ = now;
+      }
+      return skylanders::portal::Report{};
+    }
+    if (hide_speaker_reply_ && report[0] == 'M') {
+      hide_speaker_reply_ = false;
       return skylanders::portal::Report{};
     }
     ApplyAnnounceStep(report, phase_, added_reports_);
@@ -507,9 +598,12 @@ class UsbHotPlugPortal final : public skylanders::portal::PortalDevice {
 
  private:
   void TryConnect() {
+    std::lock_guard lock(g_open_mutex);
+    if (g_mode_generation.load() != generation_) return;  // another mode took over: the portal is its
     current_ = SetUpUsbPortal();
     g_usb_portal.store(current_);
     if (current_) {
+      retry_.Opened();
       phase_ = AnnouncePhase::kForceEmpty;
       added_reports_ = 0;
       // Plugged in (again) after the game set the portal up: a portal comes up switched off, and the
@@ -517,7 +611,7 @@ class UsbHotPlugPortal final : public skylanders::portal::PortalDevice {
       if (have_ready_) {
         current_->Write(last_ready_);
         hide_ready_reply_ = true;
-        hide_activate_reply_ = false;
+        hide_activate_reply_ = hide_speaker_reply_ = false;
         replayed_at_ = std::chrono::steady_clock::now();
       }
       REXLOG_INFO("Portal: usb device connected{}", have_ready_ ? " (the game's set-up sent again)" : "");
@@ -541,26 +635,32 @@ class UsbHotPlugPortal final : public skylanders::portal::PortalDevice {
     if (current_ && !current_->SeemsDisconnected()) return;
     if (current_) {
       REXLOG_WARN("Portal: usb device appears to have been disconnected; will keep retrying");
+      current_->CloseDevice();
+      WithdrawUsbPortal(current_);
       current_ = nullptr;
-      g_usb_portal.store(nullptr);
+      retry_.Failed();
     }
     const auto now = std::chrono::steady_clock::now();
-    if (now - last_attempt_ < std::chrono::seconds(1)) return;  // rate-limit hid_open attempts
+    if (now - last_attempt_ < retry_.get()) return;  // rate-limit hid_open attempts
     last_attempt_ = now;
     TryConnect();
   }
 
+  const uint32_t generation_ = g_mode_generation.load();  // made by SwitchPortalMode, after it raised the number
+  RetryWait retry_;
   skylanders::portal::UsbPortal* current_ = nullptr;  // never freed when replaced, see file comment
   AnnouncePhase phase_ = AnnouncePhase::kForceEmpty;
   int added_reports_ = 0;
   std::chrono::steady_clock::time_point last_attempt_{};
-  // Replug recovery (Core of Light #60): the game's last R and A, and which replies to hide.
+  // Replug recovery (Core of Light #60): the game's last R, A and M, and which replies to hide.
   skylanders::portal::Report last_ready_{};
   skylanders::portal::Report last_activate_{};
   bool have_ready_ = false;
   bool have_activate_ = false;
   bool hide_ready_reply_ = false;
   bool hide_activate_reply_ = false;
+  std::optional<skylanders::portal::Report> last_speaker_;
+  bool hide_speaker_reply_ = false;
   std::chrono::steady_clock::time_point replayed_at_{};
   bool was_connected_ = false;
   uint8_t unplugged_counter_ = 0;
@@ -569,9 +669,10 @@ class UsbHotPlugPortal final : public skylanders::portal::PortalDevice {
 // portal_mode "hybrid" (portal/hybrid/real_portal_bridge.h). The bridge, its thread and the USB
 // portal it drives live for the whole process like the portals; switching away stops the thread.
 std::atomic<skylanders::portal::RealPortalBridge*> g_bridge{nullptr};
-std::atomic<uint32_t> g_bridge_generation{0};
 std::mutex g_arrived_mutex;
 std::function<void(int)> g_arrived_handler;  // guarded by g_arrived_mutex
+std::function<bool()> g_toy_rules_on;        // SetRealToyRules, guarded by it too
+std::function<void(const std::vector<skylanders::portal::RealToy>&)> g_toy_judge;
 
 // What the game talks to in hybrid mode: the software portal (with the same announce dance as
 // TransitioningPortal), its light commands also going to the real portal.
@@ -584,6 +685,7 @@ class HybridPortal final : public skylanders::portal::PortalDevice {
   void Write(const skylanders::portal::Report& report) override {
     software_->Write(report);
     if (report[0] == 'C' || report[0] == 'J' || report[0] == 'L') bridge_->OnLight(report);
+    if (report[0] == 'V') bridge_->OnLightModulation(report);  // the trap light by the sound (Core of Light #153)
     // The speaker switch also goes to the real portal: its answer says whether it has a speaker.
     if (report[0] == 'M') bridge_->OnSpeakerSwitch(report);
   }
@@ -634,6 +736,7 @@ class Xbox360BridgeDevice final : public skylanders::portal::PortalDevice {
   // An Xbox 360 portal answers the speaker switch without the audio version, so any answer from it
   // means a speaker (RealPortalBridge).
   bool IsXbox360Portal() const override { return true; }
+  void CloseDevice() { x360_->Close(); }
 
   // From the game's thread: one of its speaker frames (0B 17, G.726) for this portal. The bridge's
   // thread sends it (FlushSpeakerFrames), as it sends everything else here: Xbox360Portal's writes
@@ -670,9 +773,39 @@ bool HybridSpeakerToPortal() {
   return bridge && g_bridge_has_real.load() && bridge->RealHasSpeaker() && REXCVAR_GET(portal_audio) == "auto";
 }
 
+// A piece of the villain's voice: its peak well over the stream's own quiet. The game sends speaker frames all the
+// time, silence between lines too, and how loud that decodes was never measured (code review 2026-12-04): the floor
+// is the lowest peak of the last 256 pieces (about 2 s), a voice is over max(1500, 4 x floor), so a steady hiss can't
+// keep the trap light on. Per thread (each speaker path feeds it from one thread).
+static bool VoiceAudible(std::span<const int16_t> pcm) {
+  thread_local int floor = 0, window_min = 1 << 30, pieces = 0;
+  int peak = 0;
+  for (const int16_t sample : pcm) peak = std::max(peak, sample < 0 ? -int(sample) : int(sample));
+  window_min = std::min(window_min, peak);
+  if (++pieces >= 256) {
+    floor = window_min;
+    window_min = 1 << 30;
+    pieces = 0;
+  }
+  return peak > std::max(1500, 4 * floor);
+}
+
+bool HybridTrapLightFollowsVoice() {
+  skylanders::portal::RealPortalBridge* bridge = g_bridge.load();
+  return bridge && bridge->TrapLightFollowsVoice();
+}
+
+// The villain's voice for the Wii U style trap light (RealPortalBridge::OnVoice, Core of Light #153).
+void HybridVoice(std::span<const int16_t> pcm) {
+  if (HybridTrapLightFollowsVoice() && VoiceAudible(pcm)) g_bridge.load()->OnVoice(true);
+}
+
 // Decoded (or a game hook's) speaker PCM: to the bridge's HID portal at portal_speaker_volume. For
 // an Xbox 360 portal it is taken but not played: that one gets the game's own frames instead.
 bool RouteHybridSpeakerPcm(std::span<const int16_t> pcm) {
+  // Every decoded piece, whether it plays on the PC or a HID portal's speaker. An Xbox 360 portal gets the game's own
+  // frames (RouteHybridSpeakerFrame): g_voice_ear hears those.
+  HybridVoice(pcm);
   if (!HybridSpeakerToPortal()) return false;
   if (skylanders::portal::UsbPortal* usb = g_usb_portal.load()) {
     // The portal's speaker took no sound (Core of Light #102): the usual way, the software portal's
@@ -695,20 +828,28 @@ bool RouteHybridSpeakerFrame(std::span<const uint8_t> frame) {
 void BridgeThread(skylanders::portal::RealPortalBridge* bridge, uint32_t generation) {
   skylanders::portal::UsbPortal* usb = nullptr;
   Xbox360BridgeDevice* x360 = nullptr;  // never freed, like every portal
-  auto last_attempt = std::chrono::steady_clock::now() - std::chrono::seconds(10);
-  while (g_bridge_generation.load() == generation) {
+  auto last_attempt = std::chrono::steady_clock::now() - std::chrono::seconds(60);
+  RetryWait retry;
+  while (g_mode_generation.load() == generation) {
     if (usb && usb->SeemsDisconnected()) {
       REXLOG_WARN("Hybrid portal: the USB portal seems unplugged; looking for it again");
+      usb->CloseDevice();
+      WithdrawUsbPortal(usb);
       usb = nullptr;  // never freed, like every portal
-      g_usb_portal.store(nullptr);
+      retry.Failed();
     }
     if (x360 && x360->SeemsDisconnected()) {
       REXLOG_WARN("Hybrid portal: the Xbox 360 portal seems unplugged; looking for it again");
+      x360->CloseDevice();
       x360 = nullptr;
       g_hybrid_x360.store(nullptr);
+      retry.Failed();
     }
-    if (!usb && !x360 && std::chrono::steady_clock::now() - last_attempt >= std::chrono::seconds(1)) {
+    if (!usb && !x360 && std::chrono::steady_clock::now() - last_attempt >= retry.get()) {
       last_attempt = std::chrono::steady_clock::now();
+      std::lock_guard lock(g_open_mutex);
+      if (g_mode_generation.load() != generation) break;  // another mode took over: the portal is its
+      retry.Opened();
       usb = SetUpUsbPortal();
       g_usb_portal.store(usb);
       if (!usb) {
@@ -742,6 +883,7 @@ void BridgeThread(skylanders::portal::RealPortalBridge* bridge, uint32_t generat
   g_bridge_has_real.store(false);
   g_hybrid_x360.store(nullptr);
   bridge->Step(nullptr);  // takes the copies off
+  if (x360) x360->CloseDevice();  // the next mode opens it anew
 }
 
 // Keeps a copy of a figure file before the game first saves over it in this run, and again when the
@@ -777,21 +919,30 @@ skylanders::portal::SoftwarePortal* SetUpSoftwarePortal() {
   // The source path each slot's figure was loaded from (if any) is tracked by SoftwarePortal
   // itself, set atomically with the figure's data — see PlaceFigure's doc comment for why that
   // matters. This callback just saves whatever source it is handed.
-  software->SetWriteCallback([](int slot, const skylanders::portal::FigureData& data,
+  software->SetWriteCallback([](int slot, const skylanders::portal::WrittenFigure& data,
                                 const std::optional<std::filesystem::path>& source) {
     // In hybrid mode a copy of a real figure also goes back onto the real one.
     if (skylanders::portal::RealPortalBridge* bridge = g_bridge.load()) {
       bridge->OnEmulatedWrite(slot, data);
     }
-    if (!source) return;  // this slot's figure did not come from a file
-    BackUpBeforeFirstSave(*source);
-    if (skylanders::portal::SaveFigureFileAtomic(*source, data)) {
-      REXLOG_INFO("Portal: saved changes back to slot {}'s figure file", slot);
-      skylanders::NoteFigureSave(*source, true);
-    } else {
-      REXLOG_WARN("Portal: could not save changes back to slot {}'s figure file", slot);
-      skylanders::NoteFigureSave(*source, false);
+    if (!source) {
+      // Not from a file: a co-op guest's figure goes back to the co-op add-on (network_figures.h).
+      skylanders::NoteNetworkFigureWrite(slot, data);
+      return;
     }
+    BackUpBeforeFirstSave(*source);
+    skylanders::portal::SaveError failure;
+    // The game writes several blocks a second and stands while one is saved: a file that stays busy is waited for once.
+    const int tries = skylanders::FigureSaveFailing(*source) ? 1 : 5;
+    if (skylanders::portal::SaveFigureFileAtomic(*source, data, &failure, tries)) {
+      REXLOG_INFO("Portal: saved changes back to slot {}'s figure file", slot);
+    } else {
+      static constexpr const char* kWhat[] = {"no error", "no new file can be made in its folder", "the disk is full",
+                                              "the file is read-only", "the file can't be replaced"};
+      REXLOG_WARN("Portal: could not save changes back to slot {}'s figure file: {} (error {})", slot,
+                  kWhat[static_cast<int>(failure.what)], failure.code);
+    }
+    skylanders::NoteFigureSave(*source, failure.what);
   });
   // Trace-log every 'Q'/'W' figure block, matching UsbPortal's own research logging, so both
   // backends produce comparable "Portal figure research: ..." lines for the future offset
@@ -824,6 +975,33 @@ void ReplayGameSetup(skylanders::portal::SoftwarePortal* software) {
   if (replies) REXLOG_INFO("Portal: the game's set-up sent again to the new portal");
 }
 
+// Which slots hold a figure from the figure editor (portal/edited_figures.h).
+std::mutex g_edited_mutex;
+std::set<int> g_edited_slots;
+
+void NoteEditedFigure(int slot, bool edited) {
+  bool any = false;
+  {
+    std::lock_guard lock(g_edited_mutex);
+    if (edited) {
+      g_edited_slots.insert(slot);
+    } else {
+      g_edited_slots.erase(slot);
+    }
+    any = !g_edited_slots.empty();
+  }
+  skylanders::SetEditedFigureOnPortal(any);
+}
+
+// The portal goes with everything on it: nobody takes its figures off, so the achievements would stay held.
+void ForgetEditedFigures() {
+  {
+    std::lock_guard lock(g_edited_mutex);
+    g_edited_slots.clear();
+  }
+  skylanders::SetEditedFigureOnPortal(false);
+}
+
 // Switches the active portal to `mode`, live -- called both once at startup and again every time
 // the portal_mode cvar changes afterward (e.g. from the F4 Settings overlay). The previous
 // PortalDevice, if any, is never freed: the game's hook thread reads g_portal via a fresh
@@ -841,10 +1019,21 @@ void SwitchPortalMode(std::string_view mode_text) {
                 mode_text);
     return;
   }
-  // Whatever comes next, a running bridge stops (its thread sees the new generation).
-  g_bridge_generation.fetch_add(1);
-  g_bridge.store(nullptr);
-  g_xbox360.store(nullptr);  // only the USB mode looks for one (UsbHotPlugPortal)
+  // The real portal is closed below while the bridge may be writing: a toy gets the save area it is at whole first.
+  if (skylanders::portal::RealPortalBridge* bridge = g_bridge.load(); bridge && g_bridge_has_real.load()) {
+    bridge->CloseAndWait(kToySaveLimit);
+  }
+  {
+    // Whatever comes next, a running bridge stops (its thread sees the new number), and no one opens a portal for the
+    // mode before any more.
+    std::lock_guard lock(g_open_mutex);
+    g_mode_generation.fetch_add(1);
+    g_bridge.store(nullptr);
+    // Only the USB mode looks for one (UsbHotPlugPortal); given back, or the hybrid mode couldn't open it.
+    if (skylanders::portal::Xbox360Portal* x360 = g_xbox360.exchange(nullptr)) x360->Close();
+    DropUsbPortal();  // the next mode opens it anew
+  }
+  ForgetEditedFigures();
   if (*mode == skylanders::portal::PortalMode::kNone) {
     g_portal.store(nullptr);
     g_software_portal.store(nullptr);
@@ -879,6 +1068,12 @@ void SwitchPortalMode(std::string_view mode_text) {
     if (!dir_utf8.empty()) options.backup_dir = Utf8ToPath(dir_utf8) / "real";
     options.log = [](const std::string& text) { REXLOG_INFO("{}", text); };
     options.on_backup_in_use = [](const std::string& name) { skylanders::NoteRealToyLeftOut(name); };
+    options.on_save = [](const std::string& name, bool saved) { skylanders::NoteRealToySave(name, saved); };
+    options.trap_light_like_wiiu = [] { return REXCVAR_GET(portal_trap_light) == "wiiu"; };
+    options.sound_on_portal = [] {
+      skylanders::portal::UsbPortal* usb = g_usb_portal.load();
+      return HybridSpeakerToPortal() && !(usb && usb->SpeakerGaveUp());
+    };
     options.on_arrived = [](int slot) {
       std::function<void(int)> handler;
       {
@@ -887,10 +1082,22 @@ void SwitchPortalMode(std::string_view mode_text) {
       }
       if (handler) handler(slot);
     };
+    options.gate_on = [] {
+      std::lock_guard lock(g_arrived_mutex);
+      return g_toy_rules_on && g_toy_rules_on();
+    };
+    options.on_toys = [](const std::vector<skylanders::portal::RealToy>& toys) {
+      std::function<void(const std::vector<skylanders::portal::RealToy>&)> judge;
+      {
+        std::lock_guard lock(g_arrived_mutex);
+        judge = g_toy_judge;
+      }
+      if (judge) judge(toys);
+    };
     auto* bridge = new skylanders::portal::RealPortalBridge(software, std::move(options));
     g_bridge.store(bridge);
     g_portal.store(new HybridPortal(software, bridge));  // never freed, see this function's comment
-    std::thread(BridgeThread, bridge, g_bridge_generation.load()).detach();
+    std::thread(BridgeThread, bridge, g_mode_generation.load()).detach();
     REXLOG_INFO("Portal: hybrid (portal menu and real portal)");
     return;
   }
@@ -907,20 +1114,74 @@ namespace {
 std::string g_data_folder_note;
 // What UseSharedDataFolder settled on (SharedUserDataRoot).
 std::filesystem::path g_shared_user_data_root;
+
 // What RemoveFigureFromSlot took off each slot last (TakenOffFrom).
 std::mutex g_taken_off_mutex;
 std::map<int, TakenOffFigure> g_taken_off;
 uint64_t g_taken_off_count = 0;
-}  // namespace
 
-void UseSharedDataFolder(std::filesystem::path& user_data_root, std::filesystem::path& cache_root,
-                         std::string_view game) {
+// What keeps the data folder from being used (DataFolderProblem).
+std::string g_data_folder_problem;
+
+// A title update's own folder beside a --user_data_root (Core of Light's profiles, portable data and a moved
+// Documents all pass one): "<that folder> Update" (code review 2026-12-15: the update's saves went into the game's).
+std::filesystem::path UpdateFolderBeside(const std::filesystem::path& user_data_root) {
+  std::error_code ec;
+  // Absolute: "." has no folder beside it (a drive root has none either: the copy refuses that, inside itself).
+  std::filesystem::path given = std::filesystem::absolute(user_data_root, ec).lexically_normal();
+  if (ec) given = user_data_root.lexically_normal();
+  if (!given.has_filename()) given = given.parent_path();
+  return given.parent_path() / std::filesystem::path(given.filename().u8string() + u8" Update");
+}
+
+// A title update's own folder `target`, filled once from the game's `from` (which stays as it is, with no note). A
+// failed copy leaves the target unused (CopyFolderVerified: no folder, or on Linux only the claim's lock) and stops
+// the game (DataFolderProblem): the update's saves never go into the game's folder, and the next start copies again.
+void SettleUpdateFolder(std::filesystem::path& user_data_root, std::filesystem::path& cache_root,
+                        const std::filesystem::path& from, const std::filesystem::path& target) {
   namespace fs = std::filesystem;
+  std::error_code ec;
+  if (UnusedFolder(target) && fs::is_directory(from, ec) && !fs::is_empty(from, ec)) {
+    const CopyResult copy = CopyFolderVerified(from, target);
+    if (!copy.ok) {
+      g_data_folder_problem = "Could not copy your saves from " + Utf8Path(from) + " to " + Utf8Path(target) +
+                              ", the title update's own folder (" + copy.error +
+                              ").\nFree some space or fix the folder's rights, then start the game again.";
+      g_shared_user_data_root = target;
+      return;
+    }
+    g_data_folder_note = "Data folder: " + Utf8Path(target) + ", the title update's own, copied from " +
+                         Utf8Path(from) + " (" + std::to_string(copy.files) +
+                         " files); that one stays the game's without the update";
+  } else {
+    g_data_folder_note = "Data folder: " + Utf8Path(target) + ", the title update's own";
+  }
+  fs::create_directories(target, ec);
+  user_data_root = target;
+  g_shared_user_data_root = target;
+  if (REXCVAR_GET(cache_root).empty()) cache_root = target / "cache";
+}
+
+// UseSharedDataFolder's choice of the folder; g_shared_user_data_root is the one this run uses on every way out.
+void SettleDataFolder(std::filesystem::path& user_data_root, std::filesystem::path& cache_root,
+                      std::string_view game, std::string_view copy_from) {
+  namespace fs = std::filesystem;
+  if (!REXCVAR_GET(user_data_root).empty() && !copy_from.empty()) {
+    // The launcher asking for the settings pages: nothing is copied or created (as below).
+    if (SettingsSchemaRequested()) {
+      g_shared_user_data_root = UpdateFolderBeside(user_data_root);
+      return;
+    }
+    SettleUpdateFolder(user_data_root, cache_root, user_data_root, UpdateFolderBeside(user_data_root));
+    return;
+  }
   if (!REXCVAR_GET(user_data_root).empty()) {
     g_data_folder_note = "Data folder: " + Utf8Path(user_data_root) + " (--user_data_root)";
     g_shared_user_data_root = user_data_root;
     return;
   }
+  // A title update's exe copies the game's own folder in the same data folder, which stays in use (copy_from).
+  const bool sibling_copy = !copy_from.empty();
   const fs::path old_dir = user_data_root;
   const fs::path target = DataFolder() / fs::path(std::u8string(game.begin(), game.end()));
   // The launcher asking for the settings pages needs no user data: nothing is copied or created
@@ -930,10 +1191,17 @@ void UseSharedDataFolder(std::filesystem::path& user_data_root, std::filesystem:
     g_shared_user_data_root = target;
     return;
   }
+  // The title update's own folder beside the game's in the data folder (the game's own is on a portable stick too).
+  if (sibling_copy) {
+    SettleUpdateFolder(user_data_root, cache_root, DataFolder() / fs::path(std::u8string(copy_from.begin(), copy_from.end())),
+                       target);
+    return;
+  }
   // Portable data (data_folder.h): a PC the stick visits keeps its own old folder.
   const bool portable = !PortableFolder().empty();
   std::error_code ec;
-  if (!portable && !fs::exists(target, ec) && fs::is_directory(old_dir, ec) && !fs::is_empty(old_dir, ec)) {
+  // (UnusedFolder: on Linux the claim has made the folder with its lock file already.)
+  if (!portable && UnusedFolder(target) && fs::is_directory(old_dir, ec) && !fs::is_empty(old_dir, ec)) {
     const CopyResult copy = CopyFolderVerified(old_dir, target);
     if (!copy.ok) {
       g_data_folder_note = "Data folder: could not copy " + Utf8Path(old_dir) + " to " + Utf8Path(target) +
@@ -953,6 +1221,31 @@ void UseSharedDataFolder(std::filesystem::path& user_data_root, std::filesystem:
   g_shared_user_data_root = target;
   if (REXCVAR_GET(cache_root).empty()) cache_root = target / "cache";
 }
+}  // namespace
+
+void UseSharedDataFolder(std::filesystem::path& user_data_root, std::filesystem::path& cache_root,
+                         std::string_view game) {
+  UseSharedDataFolder(user_data_root, cache_root, game, {});
+}
+
+void UseSharedDataFolder(std::filesystem::path& user_data_root, std::filesystem::path& cache_root,
+                         std::string_view game, std::string_view copy_from) {
+  // One copy of the game per data folder (one_copy_guard.h): a second one ends here, before SettleDataFolder writes
+  // anything (code review 2026-12-14: on the first start after the folder move two copies started together both
+  // copied the old folder into the new one). The claim's folder is the one the run settles on: --user_data_root, or
+  // the shared data folder's game folder (also when its copy fails and the run falls back to the old folder: both
+  // copies name the same one).
+  namespace fs = std::filesystem;
+  // (A title update's exe with --user_data_root: the folder beside it, UpdateFolderBeside.)
+  const bool given = !REXCVAR_GET(user_data_root).empty();
+  KeepOneCopy(given && !copy_from.empty() ? UpdateFolderBeside(user_data_root)
+              : given                    ? user_data_root
+                                         : DataFolder() / fs::path(std::u8string(game.begin(), game.end())),
+              game);
+  SettleDataFolder(user_data_root, cache_root, game, copy_from);
+}
+
+const std::string& DataFolderProblem() { return g_data_folder_problem; }
 
 const std::filesystem::path& SharedUserDataRoot() { return g_shared_user_data_root; }
 
@@ -1022,7 +1315,9 @@ void InstallPortal(const std::filesystem::path& default_figures_dir) {
     REXCVAR_SET(portal_figures_dir, std::string(reinterpret_cast<const char*>(u8.data()), u8.size()));
   }
 
+  StartSharedProgress();
   SwitchPortalMode(REXCVAR_GET(portal_mode));
+  WatchForWindowsShutdown();
   // portal_audio = "pc": the PC's speaker stream opens now, as the software portal's does, not on the
   // game's thread at the first word a trapped villain says (opening an audio device takes a moment).
   if (REXCVAR_GET(portal_audio) == "pc") PcSpeakerSink();
@@ -1044,6 +1339,9 @@ void InstallPortal(const std::filesystem::path& default_figures_dir) {
     }
   }
 
+  // A co-op guest's own figure from the co-op add-on, when there is one (network_figures.h).
+  skylanders::StartNetworkFigures();
+
   // Live-switch: whenever portal_mode changes after startup (e.g. from the F4 Settings overlay),
   // swap the active portal the same way. Registered once, here, at process lifetime -- never
   // unregistered, matching this project's existing "portal lives for the whole process" pattern.
@@ -1057,7 +1355,7 @@ void InstallPortal(const std::filesystem::path& default_figures_dir) {
 
 namespace {
 
-// Extras > Full gold: the figure goes on with the most gold the games allow, in the bytes the game
+// Extras > Max gold: the figure goes on with the most gold the games allow, in the bytes the game
 // reads. The file only changes when the game saves, and BackUpBeforeFirstSave copies it before
 // that, so its backups keep the gold it had. Only Skylanders: items, traps, vehicles, sidekicks
 // keep no gold, and an Imaginators creation crystal's area isn't checked for it yet.
@@ -1070,7 +1368,16 @@ void FillGold(int slot, portal::FigureData& data) {
     if (sky->category == none) return;
   }
   const auto stats = portal::ParseFigureStats(data);
-  if (!stats || stats->gold >= portal::kMaxFigureGold) return;
+  if (!stats) {
+    // Never played (the portal menu's Create): no save area to put the gold in, so the one the game
+    // writes at a figure's first save is made with it (Core of Light #193: a swap to such a figure
+    // showed 0 gold). Imaginators' own figures use other keys: left alone.
+    if (sky->game != "Imaginators" && portal::CreateFigureSaveArea(data, portal::kMaxFigureGold)) {
+      REXLOG_INFO("Extras: full gold for slot {}'s figure (never played: its first save area made)", slot);
+    }
+    return;
+  }
+  if (stats->gold >= portal::kMaxFigureGold) return;
   if (portal::SetFigureGold(data, portal::kMaxFigureGold)) {
     REXLOG_INFO("Extras: full gold for slot {}'s figure (it had {})", slot, stats->gold);
   }
@@ -1078,13 +1385,62 @@ void FillGold(int slot, portal::FigureData& data) {
 
 }  // namespace
 
-bool PlaceFigureFromFile(int slot, const std::filesystem::path& path) {
+// Each refusal says why in the log (the dev kit's live 'place' only said "could not place", 2026-12-05: three
+// different causes looked the same). The file's name only: players share their logs, and a full path has their name.
+bool PlaceFigureFromFile(int slot, const std::filesystem::path& path, bool share) {
+  const std::string name = Utf8Path(path.filename());
+  // One at a time: between Shared progress' change of the file and the figure on its slot nobody else puts it on.
+  static std::mutex placing;
+  std::lock_guard placing_lock(placing);
   portal::SoftwarePortal* software = g_software_portal.load();
-  if (!software) return false;
+  if (!software) {
+    REXLOG_WARN("Portal: '{}' not placed: the software portal isn't in use", name);
+    return false;
+  }
   auto figure = portal::LoadFigureFile(path);
-  if (!figure) return false;
+  if (!figure) {
+    // Which of LoadFigureFile's refusals (review): no file, a folder, the wrong size, or a file of the right size it
+    // couldn't read (another program holding it).
+    std::error_code ec;
+    const std::filesystem::file_status status = std::filesystem::status(path, ec);
+    std::string why;
+    if (ec && ec != std::errc::no_such_file_or_directory) {
+      why = "can't look at it (" + ec.message() + ")";
+    } else if (!std::filesystem::exists(status)) {
+      why = "the file isn't there";
+    } else if (!std::filesystem::is_regular_file(status)) {
+      why = "it isn't a file";
+    } else if (const uintmax_t size = std::filesystem::file_size(path, ec); !ec && size != 1024) {
+      why = "not a figure file (" + std::to_string(size) + " bytes; a figure dump has 1024)";
+    } else {
+      why = "the file couldn't be read (another program may hold it)";
+    }
+    REXLOG_WARN("Portal: '{}' not placed: {}", name, why);
+    return false;
+  }
+  if (RealPortalHoldsBack(portal::RealPortalBridge::UidOf(*figure))) {
+    REXLOG_WARN("Portal: '{}' not placed: its toy stands on the real portal", name);
+    return false;
+  }
+  if (share) {
+    if (const auto shared = ShareBeforePlacing(path, software->FilesInUse())) figure = shared;
+  }
   if (REXCVAR_GET(cheat_full_gold)) FillGold(slot, *figure);
-  return software->PlaceFigure(slot, *figure, path);
+  if (!software->PlaceFigure(slot, *figure, path)) {
+    REXLOG_WARN("Portal: '{}' not placed in slot {}: the same file is on another slot, or there is no slot {}", name,
+                slot, slot);
+    return false;
+  }
+  NoteEditedFigure(slot, portal::ReadEditedFigures(Utf8ToPath(REXCVAR_GET(portal_figures_dir)))
+                             .contains(portal::EditedFigureKey(*figure)));
+  return true;
+}
+
+void FinishRealToySaves(bool hurry) {
+  portal::RealPortalBridge* bridge = g_bridge.load();
+  if (bridge && g_bridge_has_real.load() && !bridge->CloseAndWait(kToySaveLimit, hurry ? kToySaveLimit : kToySaveLongest)) {
+    REXLOG_WARN("Hybrid portal: closing without waiting any longer for the toy's save");
+  }
 }
 
 void TurnRealPortalLightsOff() {
@@ -1103,6 +1459,7 @@ bool RemoveFigureFromSlot(int slot) {
   std::optional<portal::FigureData> data = software->Figure(slot);
   std::optional<std::filesystem::path> path = software->Source(slot);
   if (!software->RemoveFigure(slot)) return false;
+  NoteEditedFigure(slot, false);
   if (data) {
     std::lock_guard lock(g_taken_off_mutex);
     g_taken_off[slot] = {slot, ++g_taken_off_count, std::move(path), *data};
@@ -1127,7 +1484,13 @@ std::optional<std::filesystem::path> CreateFigureFile(const portal::SkylanderInf
   if (ec) return std::nullopt;
 
   const std::filesystem::path path = portal::UniqueFigurePath(game_dir, sky.name);
-  const portal::FigureData data = portal::CreateBlankFigure(sky.id, sky.variant);
+  portal::FigureData data = portal::CreateBlankFigure(sky.id, sky.variant);
+  // A Spyro's Adventure chase figure comes as it leaves its pack: level 5, 2100 gold (Core of Light #215). Without
+  // that save area (crypto failed) it is still a good blank figure, as before.
+  if (portal::IsMadeChaseTwin(&sky) &&
+      !portal::CreateFigureSaveArea(data, portal::kChaseStartGold, portal::kChaseStartXp)) {
+    REXLOG_WARN("Portal menu: {} made without its level 5 and gold", sky.name);
+  }
   if (!portal::SaveFigureFileAtomic(path, data)) return std::nullopt;
   return path;
 }
@@ -1138,25 +1501,29 @@ bool CreateAndPlaceFigure(int slot, const portal::SkylanderInfo& sky) {
   return path && PlaceFigureFromFile(slot, *path);
 }
 
-bool CreateAndPlaceVillainTrap(int slot, const portal::TrapVillain& villain) {
-  portal::SoftwarePortal* software = g_software_portal.load();
-  if (!software) return false;
+std::optional<std::filesystem::path> CreateVillainTrapFile(uint16_t trap_id, uint16_t trap_variant,
+                                                           const portal::TrapVillain& villain) {
   const std::string dir_utf8 = REXCVAR_GET(portal_figures_dir);
-  if (dir_utf8.empty()) return false;
-
-  const uint16_t trap_variant = portal::DefaultTrapVariant(villain.trap_id);
-  if (!trap_variant) return false;
-  const auto data = portal::CreateTrapWithVillain(villain.trap_id, trap_variant, villain);
-  if (!data) return false;
+  if (dir_utf8.empty()) return std::nullopt;
+  const auto data = portal::CreateTrapWithVillain(trap_id, trap_variant, villain);
+  if (!data) return std::nullopt;
 
   const std::filesystem::path game_dir = Utf8ToPath(dir_utf8) / "Trap Team";
   std::error_code ec;
   std::filesystem::create_directories(game_dir, ec);
-  if (ec) return false;
+  if (ec) return std::nullopt;
 
   const std::filesystem::path path = portal::UniqueFigurePath(game_dir, villain.name);
-  if (!portal::SaveFigureFileAtomic(path, *data)) return false;
-  return PlaceFigureFromFile(slot, path);
+  if (!portal::SaveFigureFileAtomic(path, *data)) return std::nullopt;
+  return path;
+}
+
+bool CreateAndPlaceVillainTrap(int slot, const portal::TrapVillain& villain) {
+  if (!g_software_portal.load()) return false;
+  const uint16_t trap_variant = portal::DefaultTrapVariant(villain.trap_id);
+  if (!trap_variant) return false;
+  const std::optional<std::filesystem::path> path = CreateVillainTrapFile(villain.trap_id, trap_variant, villain);
+  return path && PlaceFigureFromFile(slot, *path);
 }
 
 portal::SoftwarePortal* GetSoftwarePortal() { return g_software_portal.load(); }
@@ -1176,9 +1543,24 @@ bool IsRealPortalCopy(int slot) {
   return bridge && bridge->IsCopySlot(slot);
 }
 
+bool RealPortalHoldsBack(uint32_t uid) {
+  portal::RealPortalBridge* bridge = g_bridge.load();
+  return bridge && bridge->HoldsBack(uid);
+}
+
 void SetRealFigureArrivedHandler(std::function<void(int slot)> handler) {
   std::lock_guard lock(g_arrived_mutex);
   g_arrived_handler = std::move(handler);
+}
+
+void SetRealToyRules(std::function<bool()> on, std::function<void(const std::vector<portal::RealToy>& toys)> judge) {
+  std::lock_guard lock(g_arrived_mutex);
+  g_toy_rules_on = std::move(on);
+  g_toy_judge = std::move(judge);
+}
+
+void AnswerRealToys(const std::vector<portal::ToyVerdict>& verdicts) {
+  if (portal::RealPortalBridge* bridge = g_bridge.load()) bridge->Answer(verdicts);
 }
 
 portal::UsbPortal* GetUsbPortal() { return g_usb_portal.load(); }

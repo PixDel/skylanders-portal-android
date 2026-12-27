@@ -15,11 +15,35 @@ namespace skylanders::portal {
 // path is not a regular file or its size is anything else. The file is only read, never modified.
 std::optional<FigureData> LoadFigureFile(const std::filesystem::path& path);
 
+// The same for a list of all figure files, whose time and size the folder's listing gave already: a file that has both as
+// at the last reading is not opened again. Opening is what takes long: the portal menu read some 600 files twice every
+// time it came up, 3.5 s on a PC that was busy with other things (a virus scanner looks at each). A file written in the
+// last seconds is always read: a USB stick's times are only good to 2 s. Any thread.
+std::optional<FigureData> LoadFigureFileKept(const std::filesystem::path& path, std::filesystem::file_time_type mtime,
+                                             std::uintmax_t size);
+
 // Atomically writes `data` to `path`: writes to a temporary file next to it, then renames the
 // temporary file over `path`. A crash or power loss mid-save leaves the original file untouched
 // rather than a half-written one. Returns false, and leaves `path` unchanged, if either step fails
 // (for example the parent directory does not exist); the temporary file is cleaned up either way.
-bool SaveFigureFileAtomic(const std::filesystem::path& path, const FigureData& data);
+// Another program may have `path` open for a moment (a sync tool, a virus scanner): the rename is
+// tried again for about 0.2 s then. `failure` (may be null) gets what went wrong.
+enum class SaveFailure {
+  kNone,
+  kFolder,    // no new file can be made in the folder (Windows' Controlled folder access, no rights, no such folder)
+  kFull,      // the disk is full
+  kReadOnly,  // `path` is read-only (Windows 11 replaces it all the same)
+  kInUse,     // `path` can't be replaced, most likely open in another program
+};
+struct SaveError {
+  SaveFailure what = SaveFailure::kNone;
+  int code = 0;  // the system's error number, for the log
+};
+// `tries`: how often the replacing is tried, 50 ms apart, while another program has the file open. `on_disk`: the bytes are
+// on the disk before the file is replaced, so a power cut can't leave a file of zeros. Not for what a game writes in play:
+// it saves several times a second and stands meanwhile, and a hard disk takes 10 to 30 ms for it.
+bool SaveFigureFileAtomic(const std::filesystem::path& path, const FigureData& data, SaveError* failure = nullptr,
+                          int tries = 5, bool on_disk = false);
 
 // Whether a file's name makes it a figure file, any case: ".dump" (ours), ".sky" (RPCS3's, Dolphin's
 // and Cemu's virtual figures, the same 1 KB of toy data; Core of Light #88), ".bin" (a raw NFC
@@ -38,8 +62,9 @@ bool IsFigureFileName(const std::filesystem::path& path);
 inline constexpr int kFigureBackups = 10;
 std::filesystem::path FigureBackupDir(const std::filesystem::path& file, const std::filesystem::path& figures_dir);
 // Copies `file` as it is now into `backup_dir` as <name> (default: the local date and time,
-// "2026-11-02 15-04-05.dump") and deletes the oldest copies there beyond `keep`. Returns the copy's
-// path, or empty when `file` doesn't exist or the copy failed. Never throws.
+// "2026-11-02 15-04-05.dump") and deletes the oldest copies there beyond `keep`, never the new one: with a clock that
+// went back it sorts before the others. A negative `keep`: all stay. Returns the copy's path, or empty when `file` doesn't
+// exist or the copy failed. Never throws.
 std::filesystem::path BackUpFigureFile(const std::filesystem::path& file, const std::filesystem::path& backup_dir,
                                        int keep = kFigureBackups, std::string_view name = {});
 // The copies in `backup_dir`, newest first (their names sort by time): only *.dump files of exactly
@@ -57,6 +82,9 @@ bool RestoreFigureBackup(const std::filesystem::path& backup, const std::filesys
 // offset (0x10 for id, 0x1C for variant). Never fails -- any 1024-byte figure has these bytes.
 uint16_t ReadFigureId(const FigureData& data);
 uint16_t ReadFigureVariant(const FigureData& data);
+// Whether the checksum over the toy's own blocks (0 and 1: serial, id, variant) is right, as on every real toy and every
+// made one. 1024 zeros, a file after a power cut, would else be a Whirlwind (id 0).
+bool IsWholeTag(const FigureData& data);
 
 // Builds a blank, valid figure for `id`/`variant`: correct manufacturer bytes, id, variant, CRC,
 // and Mifare sector-trailer access bits (see docs/architecture.md, "Figures"). The 4-byte serial is normally

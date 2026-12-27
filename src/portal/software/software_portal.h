@@ -11,10 +11,17 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <vector>
 
 #include "portal/portal_device.h"
 
 namespace skylanders::portal {
+
+// A figure as one of the game's writes left it. `known`: the blocks that are the figure's own; of a copy still being read
+// from a real portal (PlaceLoadingFigure) the others are zeros here, however soon after the write they come in.
+struct WrittenFigure : FigureData {
+  std::bitset<kBlockCount> known;
+};
 
 // A portal implemented in software. Answers the game's command reports, holds up to 16 figures,
 // and can be driven from another thread through PlaceFigure / RemoveFigure.
@@ -40,8 +47,16 @@ class SoftwarePortal : public PortalDevice {
                                                                                   // or `source` is in another slot
   bool RemoveFigure(int slot);  // false if out of range or empty; also forgets the source
   bool HasFigure(int slot) const;
+  // Whether the slot has held the same figure for at least `time`, counted from when the game was told of it. Thread-safe.
+  bool FigureOnFor(int slot, std::chrono::milliseconds time,
+                   std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) const;
   std::optional<FigureData> Figure(int slot) const;
+  // When the game last wrote a block of the figure on this slot; nullopt before the first one. Thread-safe.
+  std::optional<std::chrono::steady_clock::time_point> LastWrite(int slot) const;
   std::optional<std::filesystem::path> Source(int slot) const;  // nullopt if empty, out of range, or no source
+  // Every file a write of the game can still go into: the figures' on the slots, both of a pending swap, and one whose write
+  // is on its way through the write callback. Nobody else may change those. Thread-safe.
+  std::vector<std::filesystem::path> FilesInUse() const;
 
   // A copy of a toy still being read from a real portal (the hybrid bridge, portal_mode hybrid):
   // only the blocks in `known` are there yet, the rest come through FillBlock. The game's read of
@@ -55,11 +70,13 @@ class SoftwarePortal : public PortalDevice {
                           std::optional<std::filesystem::path> source);
   // One more block (16 bytes) of a loading copy; answers the game's reads waiting for it. Not taken
   // (false) when the slot holds no loading copy or has the block already: the game wrote it
-  // meanwhile, and the game's data wins. Thread-safe.
-  bool FillBlock(int slot, int block, std::span<const uint8_t> bytes);
+  // meanwhile, and the game's data wins. Thread-safe. Virtual for the bridge's test, which writes right behind it.
+  virtual bool FillBlock(int slot, int block, std::span<const uint8_t> bytes);
   // The block of a loading copy the game has waited for longest, if it waits for one.
   std::optional<int> WantedBlock(int slot) const;
   bool IsLoading(int slot) const;
+  // The loading copy in this slot as it is now, with the blocks it has; nullopt when none is loading there.
+  std::optional<WrittenFigure> Loading(int slot) const;
   // The copy has every block and its source file holds `saved`: the game's writes save to the
   // source again from now on. False (still loading) when a block is missing or the data changed
   // since `saved` (a write came in meanwhile: save that and call again).
@@ -67,12 +84,19 @@ class SoftwarePortal : public PortalDevice {
   // How long a read of a loading copy's missing block waits at most.
   static constexpr std::chrono::milliseconds kReadHoldLimit{1000};
 
+  // Whether the game knows every figure that is on: it watches the portal, and has begun to read each of them at
+  // least `after_read` ago, or left it unread for `unread_limit` (a figure it has no use for). Figures that come in
+  // the same status report have no order: the game picks its players from them as it likes (network_figures.cpp).
+  // Thread-safe.
+  bool FiguresSettled(std::chrono::milliseconds after_read, std::chrono::milliseconds unread_limit,
+                      std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) const;
+
   // Called after a successful figure write ('W' to a present slot and a valid block), with the
   // slot index, the figure's full data at that point, and the source PlaceFigure was given for
   // that slot (nullopt if none). Runs on the calling thread (whichever thread called Write()),
   // outside the portal's lock. Pass nullptr to remove it.
   void SetWriteCallback(
-      std::function<void(int slot, const FigureData& data,
+      std::function<void(int slot, const WrittenFigure& data,
                          const std::optional<std::filesystem::path>& source)>
           callback);
 
@@ -95,6 +119,10 @@ class SoftwarePortal : public PortalDevice {
     bool present = false;
     SlotState state = SlotState::kEmpty;
     int reports_left = 0;  // status reports still to show kAdded
+    // When the game was told of the figure, and when it first read it since (FiguresSettled).
+    std::chrono::steady_clock::time_point added_at{};
+    std::optional<std::chrono::steady_clock::time_point> read_at;
+    std::optional<std::chrono::steady_clock::time_point> written_at;  // LastWrite
     FigureData data{};
     std::optional<std::filesystem::path> source;
     // A swap onto this slot while the game watches (Core of Light #60): the old figure is reported
@@ -116,6 +144,8 @@ class SoftwarePortal : public PortalDevice {
     std::chrono::steady_clock::time_point since{};
   };
 
+  // The slot's figure is reported as added from now on.
+  static void AnnounceLocked(Slot& s);
   // Puts a pending swap's figure into the slot (as added while active).
   void ApplySwapLocked(Slot& s);
   // Answers the reads waiting for `slot` (only those for `block` if it is >= 0): with the block
@@ -135,7 +165,8 @@ class SoftwarePortal : public PortalDevice {
   std::array<Slot, kMaxFigures> slots_{};
   bool active_ = false;
   uint8_t counter_ = 0;
-  std::function<void(int, const FigureData&, const std::optional<std::filesystem::path>&)> on_write_;
+  std::vector<std::filesystem::path> saving_;  // of the writes in the write callback now
+  std::function<void(int, const WrittenFigure&, const std::optional<std::filesystem::path>&)> on_write_;
   std::function<void(const char*, int, int, const uint8_t*, size_t)> research_log_;
 };
 

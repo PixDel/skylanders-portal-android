@@ -9,11 +9,13 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "portal/soul_gem_cache.h"
 #include "portal/soul_gem_names.h"
 
 namespace skylanders {
@@ -32,14 +34,41 @@ std::vector<std::string> SoulGemsSeen();
 // the newer save has and the older one hasn't (an empty `before` for a slot that is new). A thread of its
 // own looks at the files' times once a second and reads a file once its time stayed the same for a
 // second (the game has finished writing it); each name goes the movie's way (a log line "Soul Gem
-// (save): <name>", SoulGemsSeen, OnSoulGem). Set once, before the game runs.
+// save: <name>", SoulGemsSeen, OnSoulGem). `valid` (optional): whether a read is a whole slot; one it refuses
+// is neither compared nor kept, the next tick reads again. A slot there at the start whose first good read
+// comes later takes that read as its baseline (no finds from it); only a slot that wasn't there at the start
+// (a new game) is compared with nothing. Set once, before the game runs.
 void WatchSoulGemSaves(std::vector<std::filesystem::path> (*slots)(),
                        std::vector<std::string> (*finds)(std::span<const uint8_t> before,
-                                                         std::span<const uint8_t> after));
+                                                         std::span<const uint8_t> after),
+                       bool (*valid)(std::span<const uint8_t> slot) = nullptr);
 
+// Core of Light's Soul Gem overview (Core of Light #214): after each good read of a slot (WatchSoulGemSaves, also a
+// slot's first read at the start), the gems that slot holds go into `file`, a small text file the launcher reads
+// without the game (the game's user data, soul_gems\<title id>.txt, beside the SDK's achievements\). `all`: the
+// game's Soul Gem Skylanders in its order. `in_save`: the gems a watched file holds, with no side effects (no log
+// lines, no unlocks); an entry "A|B" stands for one of the two (a Spyro's Adventure level with two gems and one
+// found); nothing (std::nullopt) for a file that doesn't keep Soul Gems, which then stays out of the cache
+// (SuperChargers watches its slots for finished levels but keeps the gems in its options file, shared by every
+// slot). Files are named by their folder ("Skylanders - Slot 4", "SUPERCHARGERS_OPTIONS"). The text:
+// portal/soul_gem_cache.h. Set once, before WatchSoulGemSaves.
+using SoulGemsInFile = std::optional<std::vector<std::string>> (*)(const std::filesystem::path& file,
+                                                                   std::span<const uint8_t> data);
+void CacheSoulGems(std::filesystem::path file, std::vector<std::string> all, SoulGemsInFile in_save);
+// The game's Soul Gem list and what its slot saves hold (each slot once read; also when the cache file couldn't be
+// written), for the in-game Soul Gem page (achievements_ui.cpp); nothing in a game that doesn't call CacheSoulGems.
+// Any thread.
+std::optional<portal::SoulGemCache> CurrentSoulGems();
+
+// A Soul Gem the game's own scripts just handed out (Giants and Trap Team: their pickup script, the game's
+// soul_gem_hook.cpp, naming the Skylander), the same way as a save's: a log line "Soul Gem script: <name>",
+// SoulGemsSeen, OnSoulGem as a real pickup. Any thread.
+void SoulGemFromScript(const std::string& skylander);
 // Called with each Skylander's name right after its line (the portal menu: a Soul Gem run's
-// find), on the thread that opened the movie. Set once, before the game runs.
-void OnSoulGem(void (*found)(const std::string& skylander));
+// find), on the thread that opened the movie or read the save; `from_save` for a find from a save
+// (only a real pickup sets it, also in a hub; a movie can be watched again there). Set once, before
+// the game runs.
+void OnSoulGem(void (*found)(const std::string& skylander, bool from_save));
 
 // The games' SoulGemOf helpers (portal/soul_gem_names.h), here as the games know them.
 using portal::AfterPrefix;

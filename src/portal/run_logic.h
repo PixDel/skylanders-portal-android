@@ -5,9 +5,15 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
+#include <utility>
 #include <vector>
+
+#include "portal/figure_catalog.h"
+#include "portal/figure_info.h"
 
 namespace skylanders::portal::run {
 
@@ -19,6 +25,10 @@ std::string NameKey(std::string_view name);
 // (Trap Team), Academy (SuperChargers), Hub_2016 and Overland_Map (Imaginators).
 bool IsHubLevel(std::string_view level);
 
+// Whether it is an arena where players fight each other: PvP_Level_001 and on (Spyro's Adventure, Giants). Swap Force
+// and the later games have a state of their own for a defeat there (PvPDead), which isn't told as a fall at all.
+bool IsVersusLevel(std::string_view level);
+
 // Whether `character` belongs to `game`'s starter pack (the Skylanders the game came with), by name
 // in any spelling: "Spyro's Adventure" Spyro, Gill Grunt, Trigger Happy. An empty `game` (not known)
 // takes every game's starters.
@@ -27,6 +37,10 @@ bool IsStarter(std::string_view game, std::string_view character);
 // The starter pack's names of `game` (every game's for an empty `game`).
 std::vector<std::string_view> StartersOf(std::string_view game);
 
+// The run's list `open` with `game`'s starters added: the starters of a game the run was played in stay free in the
+// games after it ("wer im Team war, bleibt", the owner 2026-11-30). An empty `game` (not known) leaves it as it is.
+std::string WithStarters(std::string_view open, std::string_view game);
+
 // A list of names separated by ';', empty parts left out.
 std::vector<std::string> SplitList(std::string_view list);
 // Whether the list has `name` (in any spelling).
@@ -34,7 +48,285 @@ bool ListHas(std::string_view list, std::string_view name);
 // The list with `name` added at the end.
 std::string ListAdd(std::string_view list, std::string_view name);
 
-// Each player's team in the current level, as character keys (NameKey).
+// A Soul Gem run as the owner described it (2026-11-13): the starters at first, a Soul Gem found
+// brings its Skylander, and the Skylanders the game has no Soul Gem for come one per level
+// finished, not always in the same order; a level played again brings nothing.
+
+// Whether finishing `level` of `game` brings a Skylander: a level (not a hub) not in `done`, the
+// levels finished so far in this run (RunState::done, LevelKey entries).
+bool FirstFinish(std::string_view game, std::string_view level, std::string_view done);
+
+// The Skylander a first finish brings: one of `candidates` (the game's Skylanders without a Soul
+// Gem in it, no starters) that `open` (the run's list: the finds and the earlier rewards) doesn't
+// have yet, chosen by `random` (any number: the game draws one, the tests fix it); "" when none is
+// left.
+std::string PickReward(const std::vector<std::string>& candidates, std::string_view open, uint32_t random);
+
+// How many Skylanders a first finish brings: the `left` still locked spread over the `levels_left`
+// story levels not finished yet (this one included), rounded up, so all are free by the last
+// level ("Spread over the story", darkmattereli-hue on #71, 2026-11-13). No level left: all.
+size_t RewardCount(size_t left, size_t levels_left);
+
+// The run's state, one for all six games (the Skylanders freed in one game stay free in the next:
+// darkmattereli-hue on #71), kept as text: "open=<names>" and "done=<game>/<level> ..." lines,
+// each a ';' list, and since #284 "coins=", "picks=", "offer=" and "shop=", written only when they hold something, so
+// the file of a run without them stays as an older version wrote it. Other lines are left out.
+struct RunState {
+  std::string open;  // the Skylanders freed so far: Soul Gems found and level rewards
+  std::string done;  // the levels finished so far, "<game>/<level>"
+  uint32_t coins = 0;  // the run's own coins, nothing to do with a figure's gold
+  uint32_t picks = 0;  // choices the player still has to make, the one of `offer` counted
+  std::string offer;   // the Skylanders to choose from now; kept, so leaving the game doesn't deal new ones
+  std::string shop;    // what the shop has until the next level is finished for the first time
+  std::string theme;   // the seller's theme for that stock, an element's name (ThemeNamed); empty: no seller
+  // A Nuzlocke run only (Core of Light #263), kept in a file of its own, so a Soul Gem run going on stays as it is:
+  std::string fallen;     // the Skylanders that fell: gone until a new run
+  std::string graves;     // where they fell: a ';' list of "<name>|<level's name>|<the Skylander's level>"
+  std::string packs;      // the packs to choose a first Skylander from, one in each
+  uint32_t starters = 0;  // who has taken a first Skylander from the packs: bit 0 the first player, bit 1 the second, ...
+  uint32_t redrawn = 0;   // how often the packs were drawn again
+  // New Skylanders come by Soul Gems (run_nuzlocke_gems): the line "way=gems". Without it, as in every run from before the
+  // choice was there, by finished levels. Chosen when the run begins (ChooseWay) and the same until a new one.
+  bool gems = false;
+  // Which rules the functions below go by. Not in the file: the file it was read from says it.
+  bool nuzlocke = false;
+  // A Nuzlocke run: only these can come, as keys (NameKey); empty: everyone. The ones the menu can put on, since
+  // Imaginators' toys need a file of the player's own. Not in the file either.
+  std::unordered_set<std::string> only;
+};
+RunState ParseRunState(std::string_view text);
+std::string FormatRunState(const RunState& state);
+// Whether `text` is a whole run file as FormatRunState writes it: not empty, not cut off, not the zeros a power cut
+// leaves. Another one is read from the copy next to it (<file>.bak), else as far as it goes.
+bool IsWholeRunText(std::string_view text);
+// The key a finished level has in RunState::done.
+std::string LevelKey(std::string_view game, std::string_view level);
+
+// How a level brings Skylanders (Core of Light #284, the owner 2026-12-22: both ways, each its own switch).
+struct RunRules {
+  bool random = true;  // RewardCount Skylanders, picked at random (the run as it was before)
+  bool pick = false;   // the player chooses one of three; with `random` too, one is chosen and the rest come at random,
+                       // without it every one of the level's Skylanders is a choice
+  bool shop = false;   // coins for a level finished for the first time, and something to buy with them
+  bool seller = false;  // the shop is a character in the hub: its stock is DealWares'
+};
+// The coins. Turning a choice down twice is one buy in the shop ("nicht zu viel", the owner).
+inline constexpr uint32_t kCoinsDeclined = 50;
+inline constexpr uint32_t kCoinsLevel = 25;  // only with the shop: without it nothing would take them
+inline constexpr uint32_t kShopPrice = 100;
+inline constexpr size_t kOfferSize = 3;
+inline constexpr size_t kShopSize = 3;
+inline constexpr uint32_t kMaxCoins = 9999;
+
+using Random = std::function<uint32_t()>;  // any number; the game draws, the tests fix it
+
+// Up to `count` different Skylanders of `candidates` that neither `open` nor `keep` has, `keep` first: a ';' list. Names
+// of `keep` that are free by now or aren't in `candidates` (another game is running) are replaced.
+std::string Deal(const std::vector<std::string>& candidates, std::string_view open, std::string_view keep, size_t count,
+                 const Random& random);
+
+// Finishing `level` of `game` in this run: the Skylanders it frees at once. Changes `state`: they are in `open`, the
+// level in `done`, the choices in `picks` and `offer`, the coins, a new stock in the shop. Nothing happens for a hub or a
+// level finished before. `story`: the game's story levels (empty: not known, then a level brings one Skylander).
+std::vector<std::string> FinishLevel(RunState& state, std::string_view game, std::string_view level,
+                                     const std::vector<std::string>& story, const RunRules& rules, const Random& random);
+
+// The offer fit for `game` (Deal): after a game was changed or an offered Skylander was bought. No Skylander left to
+// offer: the choices end.
+void RefreshOffer(RunState& state, std::string_view game, const Random& random);
+
+// The player takes `name` of the offer: it is free, and the next choice is dealt if there is one. False when the offer
+// doesn't have it.
+bool TakeOffer(RunState& state, std::string_view game, std::string_view name, const Random& random);
+// The player takes nobody: coins instead. False without an offer.
+bool DeclineOffer(RunState& state, std::string_view game, const Random& random);
+
+// Buys `name` from the shop. False when it isn't in the stock or the coins don't reach. Its place stays empty until the
+// next level, so a full purse can't empty the list in one go.
+bool Buy(RunState& state, std::string_view name);
+
+// The seller in the hub (portal/run_seller.h). Each stock has its own theme, so another seller each time: `least` to `most`
+// of the wares have his element, the others have another one ("Spooky" and Undead: themuffin_god's idea).
+struct SellerTheme {
+  std::string_view seller;  // who that is; empty: not decided yet
+  Element element;
+  uint8_t least, most;
+};
+inline constexpr SellerTheme kSellerThemes[] = {
+    {"Spooky", Element::kUndead, 1, 2}, {"", Element::kMagic, 1, 2}, {"", Element::kEarth, 1, 2},
+    {"", Element::kWater, 1, 2},        {"", Element::kFire, 1, 2},  {"", Element::kTech, 1, 2},
+    {"", Element::kLife, 1, 2},         {"", Element::kAir, 1, 2},   {"", Element::kLight, 1, 1},
+    {"", Element::kDark, 1, 1},
+};
+// The theme of an element, or by the element's English name (RunState::theme); null when there is none.
+const SellerTheme* ThemeOf(Element element);
+const SellerTheme* ThemeNamed(std::string_view element);
+// A new stock for the seller, and his theme with it. He sells `game`'s real Soul Gems (HasSoulGem), of the Skylanders this
+// run doesn't have yet; the run's other Skylanders only when fewer of those are left than he has places.
+void DealWares(RunState& state, std::string_view game, const Random& random);
+// The stock fit for `game`: a ware from another game, or one that is free by now, is replaced. A place that was bought
+// empty stays empty.
+void RefreshWares(RunState& state, std::string_view game, const Random& random);
+
+// A Nuzlocke run, as with Pokemon (the owner, 2026-12-22): nobody is there at the start, not even the game's starters; the
+// first Skylander comes from one of three packs; a level finished for the first time brings one new Skylander (at random,
+// or one of three to choose); one that falls is gone for the whole run. Soul Gems bring nobody. FinishLevel, TakeOffer,
+// DeclineOffer, RefreshOffer and Buy above follow these rules for a state with `nuzlocke`.
+// With RunState::gems the others come as in a Soul Gem run instead: a Soul Gem brings its Skylander (FindGem), and levels,
+// choices and the shop bring those the game has no Soul Gem for, all of them by the last story level.
+
+// Whether the run has begun: somebody is or was in it, or a level counts already.
+bool RunBegun(const RunState& state);
+// How new Skylanders come into a Nuzlocke run, as the setting says it now; nothing changes in one that has begun.
+void ChooseWay(RunState& state, bool gems);
+// `name`'s Soul Gem was found in `game`: they join the run. False when nobody comes: in the run already, fallen, a starter
+// of a Soul Gem run, a Nuzlocke run by finished levels, or a gem that isn't a Skylander's this run could bring (Imaginators
+// has some for its battle classes).
+bool FindGem(RunState& state, std::string_view game, std::string_view name);
+
+// Everyone who can turn up in `game`: each character it can use, the starters and those with a Soul Gem too.
+// `only`: as RunState::only.
+std::vector<std::string> NuzlockeCandidates(std::string_view game, const std::unordered_set<std::string>& only = {});
+inline constexpr size_t kPacks = 3;
+// Deals the packs when `player` (0 = the first) has no first Skylander yet: three different ones, of three different
+// elements while there are enough. Packs dealt before stay, but one whose Skylander `game` doesn't have (they were dealt
+// for another game) or who is in the run by now is dealt anew. False when there is nothing to open for this player.
+bool DealPacks(RunState& state, std::string_view game, uint32_t player, const Random& random);
+// Three new packs, at most `allowed` times in a run. False when that is used up or no packs are there.
+bool RedrawPacks(RunState& state, std::string_view game, uint32_t player, uint32_t allowed, const Random& random);
+// `player` opens pack `index`: the Skylander in it joins, the others go. Its name, "" when there is no such pack, the
+// player has a first Skylander already or this one was in the run before.
+std::string OpenPack(RunState& state, uint32_t player, size_t index);
+// `name` fell: out of the run. False when it wasn't in it (one that fell before, another player's).
+// `place`: the level's name as the player reads it ("": not known), `level`: the Skylander's own (0: not known).
+bool Fall(RunState& state, std::string_view name, std::string_view place = {}, uint32_t level = 0);
+// Where `name` fell; empty for one that didn't, or from a run file without it.
+struct Grave {
+  std::string place;
+  uint32_t level = 0;
+};
+Grave GraveOf(const RunState& state, std::string_view name);
+// Whether the run is over: somebody fell, nobody is left and no choice waits.
+bool RunLost(const RunState& state);
+
+// The profile's game mode (game_mode.txt next to its figures, for all six games: the owner, 2026-12-22): lines
+// "<setting>=<value>" with the names of the run's settings. A setting the file has goes before the game's own settings
+// file. The settings it may have; other names are left alone (a newer version's).
+inline constexpr std::string_view kModeSettings[] = {"run_soul_gems", "run_nuzlocke", "run_level_random", "run_level_pick",
+                                                     "run_shop",      "run_redraw",   "run_team_size",
+                                                     "run_no_healing", "run_nuzlocke_gems"};
+// The lines of `text` with a name of kModeSettings and a value, in the file's order, each name once (its last line).
+std::vector<std::pair<std::string, std::string>> ParseModeFile(std::string_view text);
+// `text` with `name` set to `value`: its line replaced, or added at the end. Every other line stays.
+std::string SetModeLine(std::string_view text, std::string_view name, std::string_view value);
+
+// The game modes (the owner, 2026-12-24: a limit of 2 stood in the normal game, and nobody knew why). Normal is the plain
+// game. Challenge has every figure and the player's own rules, a limit of Skylanders per level (run_team_size) or "No
+// healing" (run_no_healing), and no setting of its own: any of the two without a run is a challenge. In a run they are extra
+// rules. For the portal menu and the launcher alike.
+enum class Mode { kNormal, kChallenge, kSoulGems, kNuzlocke };
+using ModeValues = std::vector<std::pair<std::string, std::string>>;  // names of kModeSettings with their values
+// The mode the settings say; a Nuzlocke run goes before a Soul Gem run.
+Mode ModeOf(const ModeValues& values);
+// The mode after `now` in the menu's order, round and round; `nuzlocke`: that one is offered.
+Mode NextMode(Mode now, bool nuzlocke);
+
+// `values` once the player chose mode `to`. Normal always has no limit and healing. Challenge keeps the rules it comes with,
+// without any it begins with a limit of kChallengeLimit. The rules of a challenge end with it: a run chosen after it begins
+// without them, or going through the modes would leave a limit behind; from one run to the other they stay. Every other
+// value stays, a name that is missing is added at the end.
+inline constexpr int kChallengeLimit = 3;
+ModeValues ChangeMode(ModeValues values, Mode to);
+// The limit `step` (1 or -1) further on, 1 to 6 and round; 0, no limit, only in a run or with no healing: a challenge
+// without a rule would be the normal game.
+int NextTeamSize(const ModeValues& values, int step);
+// `values` with no healing on or off. Off in a challenge without a limit: kChallengeLimit, so it stays one.
+ModeValues SetNoHealing(ModeValues values, bool on);
+// What a player reads whose team has its `size` Skylanders in this level, in the words of the page "Game mode".
+std::string TeamFullText(int size, bool german);
+// A limit stored before there was a Challenge (the normal game had one then) makes the game a Challenge nobody chose. Said
+// once: true while `values` are a Challenge with a limit and the mode file `text` has no line kChallengeTold, which is
+// written with the message, and whenever the menu's page stores something.
+inline constexpr std::string_view kChallengeTold = "challenge_told";
+bool ChallengeUntold(const ModeValues& values, std::string_view text);
+std::string ChallengeText(int size, bool german);
+
+// The page "Game mode" while it is open: a copy of the settings, so a step through the modes changes nothing yet (each
+// one counted at once until 2026-12-24: with a real toy standing there, going past a run threw it off the game's portal).
+// What it says is stored in one go when the page is left.
+class ModePage {
+ public:
+  explicit ModePage(ModeValues opened) : opened_(opened), now_(std::move(opened)) {}
+
+  const ModeValues& values() const { return now_; }
+  Mode mode() const { return ModeOf(now_); }
+  bool On(std::string_view name) const;
+  int Number(std::string_view name) const;
+
+  // The next mode, always from the settings the page was opened with: once round changes nothing, a run's own limit
+  // included. What was set on the page for the mode that is left goes with it.
+  void StepMode(bool nuzlocke);
+  void StepTeamSize() { Set("run_team_size", std::to_string(NextTeamSize(now_, 1))); }
+  void StepRedraw() { Set("run_redraw", std::to_string((Number("run_redraw") + 1) % 4)); }
+  void SwitchNoHealing() { now_ = SetNoHealing(now_, !On("run_no_healing")); }
+  void Switch(std::string_view name) { Set(name, On(name) ? "false" : "true"); }
+
+  // What has to be stored: nothing, or what is another value now; with another mode all four settings that make one.
+  ModeValues Changes() const;
+  // On now, and off when the page was opened.
+  bool TurnsOn(std::string_view name) const;
+  // The mode file's text with the changes, to be written once; without a change the text as it is, to the byte. A file
+  // with none of the settings gets every one, so the other games play by the same rules and not by their own settings files.
+  std::string FileText(std::string_view before) const;
+
+ private:
+  void Set(std::string_view name, std::string_view value);
+
+  ModeValues opened_, now_;
+};
+
+// Soul Gems by game, from the discs' level archives (2026-11-13): each game has one for each
+// Skylander it brought (Giants its 16, Trap Team its 36 with the starters, Swap Force its swappers
+// and cores, SuperChargers its SuperChargers, Imaginators its Senseis), Spyro's Adventure for 28 of
+// its 33. `character` is a name as CharacterName gives it.
+// Bash, Zap, Drobot and Boomer count as without one: they are Spyro's Adventure's only level rewards. Their gems are
+// there too and free them as well (GemOrLevels).
+bool HasSoulGem(std::string_view game, std::string_view character);
+// Bash, Zap, Drobot and Boomer in Spyro's Adventure: freed by their Soul Gem or by a level's reward, whichever is first.
+bool GemOrLevels(std::string_view game, std::string_view character);
+// Whether a figure is one of the run's Skylanders (a character, a Mini or a version of one), not a
+// sidekick figure, vehicle, trap, item, creation crystal or one of the Nintendo-only two.
+bool IsRunCharacter(const SkylanderInfo& sky);
+// A sidekick figure (Spyro's Adventure's, Giants') of a character that is a Mini from Trap Team on:
+// the same toy. A companion in the games with sidekicks, locked with its Mini from Trap Team on
+// (SidekicksAreMinis).
+bool IsMiniSidekick(const SkylanderInfo& sky);
+// Any figure of a Mini's character: the sidekick figures, the Minis and their variants (Gnarly
+// Barkley). The menu of a game with sidekicks shows a Trap Team Mini as a version of the sidekick.
+bool IsMiniToy(const SkylanderInfo& sky);
+// Whether the games of portal_menu_games (a ';' list, as the menu's companion kind reads it: any of
+// them from Trap Team on) take the sidekick figures as Minis.
+bool SidekicksAreMinis(std::string_view games);
+// Imaginators' Soul Gems by code name (the tracker SoulGem_WeedWhacker, the movie SG_WeedWhacker.bk2):
+// the Sensei's name ("Ambush"), or "" for a name that isn't one of the 16. From the game's tracker
+// list: each tracker points to its Sensei's ability upgrades, those to the toy (Core of Light #71,
+// 2026-12-02). Also reads run files written before the fix, which kept the code names.
+std::string_view SenseiOfGemCode(std::string_view name);
+// The Skylanders a first finish can bring in `game`: every character the game can use (the ones of
+// this game and the games before it, the Minis from Trap Team on; no sidekick figures, vehicles,
+// traps, items or creation crystals) without a Soul Gem in it and not a starter, each once, in the
+// catalog's order.
+std::vector<std::string> RewardCandidates(std::string_view game);
+// An Imaginators creation crystal in a Soul Gem run (Core of Light #71, plotylty's idea, 2026-12-02): its
+// Imaginator is free once a Sensei of its battle class is (a starter or freed by a Soul Gem), as the Senseis teach
+// their classes in the game. `class_senseis`: that class's Senseis (CharacterName); `open`: the free characters'
+// keys (NameKey). An empty crystal (`has_class` false: no Imaginator made on it yet) and a class without known
+// Senseis are free, so a new Imaginator can always be made.
+bool CrystalLocked(bool has_class, const std::vector<std::string>& class_senseis,
+                   const std::unordered_set<std::string>& open);
+
+// Each player's team in the current level, as character keys (NameKey). Counted with and without a limit, so one set in the
+// middle of a level knows who was played there already.
 class Teams {
  public:
   static constexpr uint32_t kPlayers = 4;

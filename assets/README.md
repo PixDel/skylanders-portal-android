@@ -11,6 +11,21 @@ Changed for the menus: only the card's rim and its shadow are kept (the inside m
 is the top edge mirrored (the card's bottom carries an emblem). It is built into the games (CMakeLists.txt makes the
 bytes `portal_menu.cpp` includes) and drawn as a 9-slice around each panel (`menu_draw.cpp`, DrawPanel).
 
+`menu_bar.png` is his `option_bar.png` from the launcher, unchanged: the bar at the bottom of the portal menu that
+holds the buttons (`portal_look.cpp`, DrawMenuBar).
+
+## The menus' symbols
+
+`menu_symbols.png` holds six symbols made for these menus with an image generator (ChatGPT, 2026-12-22) and cut out by
+hand: a magic item, a level, a trap, a vehicle, a sidekick, a random Soul Gem. White with an alpha channel, 128 pixels
+each in the upper row and 48 in the lower one (`portal_menu.cpp`, DrawSymbol). Nothing in them comes from a game.
+
+## The settings' example picture
+
+`setting_resolution.png` shows what the steps of *Resolution* do (F4 > Graphics): a corner of morpheus284's
+background from Core of Light (`assets/ui/morpheus284/background.jpg` there, CC BY 4.0) at 1x to 4x, two by two. It is
+not a picture of a game.
+
 ## The PlayStation button prompts, by Laytonator2
 
 `prompts_playstation/` holds the PlayStation buttons the games' prompts show with the PlayStation setting (cross,

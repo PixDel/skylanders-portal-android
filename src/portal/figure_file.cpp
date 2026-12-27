@@ -1,15 +1,70 @@
 #include "portal/figure_file.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <ctime>
 #include <fstream>
+#include <mutex>
 #include <random>
 #include <string>
 #include <system_error>
+#include <thread>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace skylanders::portal {
+
+namespace {
+
+// The system's error number of the file call just made (a stream only says that it failed).
+int LastFileError() {
+#ifdef _WIN32
+  return static_cast<int>(GetLastError());
+#else
+  return errno;
+#endif
+}
+
+bool DiskFull(int code) {
+#ifdef _WIN32
+  return code == ERROR_DISK_FULL || code == ERROR_HANDLE_DISK_FULL || code == ERROR_DISK_QUOTA_EXCEEDED;
+#else
+  return code == ENOSPC || code == EDQUOT;
+#endif
+}
+
+// What was written to `file` is on the disk, not only in the system's memory.
+bool FlushToDisk(std::FILE* file) {
+  if (std::fflush(file) != 0) return false;
+#ifdef _WIN32
+  return _commit(_fileno(file)) == 0;
+#else
+  return fsync(fileno(file)) == 0;
+#endif
+}
+
+bool IsReadOnly(const std::filesystem::path& path) {
+  std::error_code ec;
+  const std::filesystem::file_status status = std::filesystem::status(path, ec);
+  return !ec && std::filesystem::exists(status) &&
+         (status.permissions() & std::filesystem::perms::owner_write) == std::filesystem::perms::none;
+}
+
+}  // namespace
 
 std::optional<FigureData> LoadFigureFile(const std::filesystem::path& path) {
   std::error_code ec;
@@ -24,10 +79,37 @@ std::optional<FigureData> LoadFigureFile(const std::filesystem::path& path) {
   return data;
 }
 
-bool SaveFigureFileAtomic(const std::filesystem::path& path, const FigureData& data) {
-  // Random per-call sibling name opened exclusively with C++23 ios::noreplace (O_CREAT|O_EXCL on
-  // POSIX, CREATE_NEW on Windows) so a planted "<path>.tmp" symlink cannot be followed to
-  // overwrite another file, while keeping the rename atomic on the same filesystem.
+std::optional<FigureData> LoadFigureFileKept(const std::filesystem::path& path, std::filesystem::file_time_type mtime,
+                                             std::uintmax_t size) {
+  // Not a figure by the listing: asked again the slow way, a listing may be behind for a linked file.
+  if (size != kFigureSize) return LoadFigureFile(path);
+  using Kept = std::pair<std::filesystem::file_time_type, FigureData>;
+  static std::mutex mutex;
+  static auto& kept = *new std::unordered_map<std::filesystem::path::string_type, Kept>;  // a thread may still read at the end
+  {
+    std::lock_guard lock(mutex);
+    if (const auto it = kept.find(path.native()); it != kept.end() && it->second.first == mtime) return it->second.second;
+  }
+  std::optional<FigureData> data = LoadFigureFile(path);
+  if (data && mtime + std::chrono::seconds(4) < std::filesystem::file_time_type::clock::now()) {
+    std::lock_guard lock(mutex);
+    kept.insert_or_assign(path.native(), Kept{mtime, *data});
+  }
+  return data;
+}
+
+bool SaveFigureFileAtomic(const std::filesystem::path& path, const FigureData& data, SaveError* failure, int tries,
+                          bool on_disk) {
+  const auto fail = [failure](SaveFailure what, int code) {
+    if (failure) *failure = {DiskFull(code) ? SaveFailure::kFull : what, code};
+    return false;
+  };
+  if (failure) *failure = {};
+  // Random per-call sibling name opened exclusively with C's "x" (O_CREAT|O_EXCL on POSIX,
+  // CREATE_NEW on Windows) so a planted "<path>.tmp" symlink cannot be followed to overwrite
+  // another file, while keeping the rename atomic on the same filesystem. Not C++23's
+  // ios::noreplace: with libc++ and other files of the program built as C++20, the linker may
+  // take their inline filebuf::open, which refuses that mode (2026-12-23, the 3DS port).
   std::random_device rd;
   std::seed_seq seed{rd(), rd(), rd(), rd()};
   std::mt19937_64 rng(seed);
@@ -36,24 +118,35 @@ bool SaveFigureFileAtomic(const std::filesystem::path& path, const FigureData& d
                 static_cast<unsigned long long>(rng()), static_cast<unsigned long long>(rng()));
   const std::filesystem::path tmp = path.parent_path() / std::filesystem::path(name);
   {
-    std::ofstream out(tmp, std::ios::binary | std::ios::noreplace);
-    if (!out) return false;
-    out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
-    if (!out.good()) {
-      out.close();
+#ifdef _WIN32
+    std::FILE* out = _wfopen(tmp.c_str(), L"wbx");
+#else
+    std::FILE* out = std::fopen(tmp.c_str(), "wbx");
+#endif
+    if (!out) return fail(SaveFailure::kFolder, LastFileError());
+    bool written = std::fwrite(data.data(), 1, data.size(), out) == data.size() && (!on_disk || FlushToDisk(out));
+    int code = written ? 0 : LastFileError();
+    if (std::fclose(out) != 0) {  // writes what the stream still holds: a full disk shows only here
+      if (written) code = LastFileError();
+      written = false;
+    }
+    if (!written) {
       std::error_code ignore;
       std::filesystem::remove(tmp, ignore);
-      return false;
+      return fail(SaveFailure::kFolder, code);
     }
   }
+  const bool read_only = IsReadOnly(path);
   std::error_code ec;
-  std::filesystem::rename(tmp, path, ec);
-  if (ec) {
-    std::error_code ignore;
-    std::filesystem::remove(tmp, ignore);
-    return false;
+  for (int attempt = 0;; ++attempt) {
+    std::filesystem::rename(tmp, path, ec);
+    if (!ec) return true;
+    if (read_only || attempt + 1 >= tries) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
   }
-  return true;
+  std::error_code ignore;
+  std::filesystem::remove(tmp, ignore);
+  return fail(read_only ? SaveFailure::kReadOnly : SaveFailure::kInUse, ec.value());
 }
 
 namespace {
@@ -104,16 +197,29 @@ std::filesystem::path BackUpFigureFile(const std::filesystem::path& file, const 
     std::strftime(text, sizeof(text), "%Y-%m-%d %H-%M-%S.dump", &local);
     file_name = text;
   }
-  const std::filesystem::path copy = backup_dir / file_name;
+  std::filesystem::path copy = backup_dir / file_name;
+  if (std::filesystem::exists(copy, ec)) {  // two within a second
+    copy = UniqueFigurePath(backup_dir, std::string_view(file_name).substr(0, file_name.rfind('.')));
+  }
   std::filesystem::copy_file(file, copy, std::filesystem::copy_options::overwrite_existing, ec);
   if (ec) return {};
+  // As good as it goes: a read-only file's copy can't be opened for it, and is a good copy all the same.
+#ifdef _WIN32
+  std::FILE* written = _wfopen(copy.c_str(), L"r+b");
+#else
+  std::FILE* written = std::fopen(copy.c_str(), "r+b");
+#endif
+  if (written) {
+    FlushToDisk(written);
+    std::fclose(written);
+  }
   // The names sort by time; the oldest go first.
   std::vector<std::filesystem::path> copies;
   for (std::filesystem::directory_iterator it(backup_dir, ec), end; !ec && it != end; it.increment(ec)) {
-    if (it->path().extension() == ".dump") copies.push_back(it->path());
+    if (it->path().extension() == ".dump" && it->path().filename() != copy.filename()) copies.push_back(it->path());
   }
   std::sort(copies.begin(), copies.end());
-  for (size_t i = 0; keep >= 0 && copies.size() - i > static_cast<size_t>(keep); ++i) {
+  for (size_t i = 0; keep >= 0 && i < copies.size() && copies.size() - i + 1 > static_cast<size_t>(keep); ++i) {
     std::error_code ignore;
     std::filesystem::remove(copies[i], ignore);
   }
@@ -142,7 +248,7 @@ bool RestoreFigureBackup(const std::filesystem::path& backup, const std::filesys
   if (!data) return false;
   std::error_code ec;
   if (std::filesystem::exists(file, ec) && BackUpFigureFile(file, backup_dir).empty()) return false;
-  return SaveFigureFileAtomic(file, *data);
+  return SaveFigureFileAtomic(file, *data, nullptr, 5, true);
 }
 
 namespace {
@@ -171,6 +277,10 @@ uint16_t ReadFigureId(const FigureData& data) {
 
 uint16_t ReadFigureVariant(const FigureData& data) {
   return static_cast<uint16_t>(data[0x1C] | (static_cast<uint16_t>(data[0x1D]) << 8));
+}
+
+bool IsWholeTag(const FigureData& data) {
+  return Crc16Ccitt(data.data(), 0x1E, 0xFFFF) == (data[0x1E] | (static_cast<uint16_t>(data[0x1F]) << 8));
 }
 
 FigureData CreateBlankFigure(uint16_t id, uint16_t variant, std::array<uint8_t, 4> serial) {

@@ -47,16 +47,48 @@ bool SettingsSchemaRequested();
 // launcher shows the values the game starts with.
 void ApplyGraphicsDefaults();
 
+// The SDK's native Vulkan renderer (rexgpu-native, rexglue-sdk PR #4) in place of the Xenos one: the games'
+// "DirectX or Vulkan" choice gpu_backend = "native", or gpu_plugin = "native" by hand. Vulkan only; it has none
+// of the Xenos renderer's own settings (native surfaces) and replaces no textures (button prompts, texture packs).
+// False again once LoadChosenGpuPlugin had to fall back to the Xenos one (rexgpu-native.dll missing).
+bool NativeRenderer();
+
+// Whether the game draws with Vulkan: gpu_backend = "vulkan", or the native renderer chosen (it runs on Vulkan,
+// and so does its fallback). Textures are replaced in the D3D12 cache only.
+bool VulkanRenderer();
+
+// Fits a game's pages to this system: without D3D12 (Linux) "DirectX or Vulkan" doesn't offer it and says that
+// Automatic is Vulkan (SSARecomp #80). The settings menu and the launcher's schema both call it.
+void FitPagesToSystem(std::vector<SettingsPage>& pages);
+
+// Whether this start is the one with the plain picture (plain_picture, F4 > Game): Core of Light's and the game's own
+// settings for the picture are the console's, on the renderer tested most. LoadChosenGpuPlugin sets them as if they stood on
+// the command line, so they win over the settings file and are never written into it.
+bool PlainPicture();
+
+// Loads the GPU plugin for that choice into config.graphics, unless one is there: the native one on Vulkan, else
+// config.gpu_plugin ("xenos" when empty) on gpu_backend. When the native one can't be loaded (its DLL missing),
+// the Xenos one on Vulkan instead, with a line in the log, not the SDK's fatal message. Call in OnPreSetup, so the
+// plugin's settings exist before the game's defaults set them.
+void LoadChosenGpuPlugin(rex::RuntimeConfig& config);
+
+// One-time updates of a settings file an older setup wrote, counted by settings_version in the file. 1 (Core of
+// Light #240): every setup until December 2026 wrote render_target_path_d3d12 = "rtv" (Fast), and that
+// overrode the SDK's own choice, which takes the Exact path (ROV) on Intel graphics older than Arc: Fast draws
+// garbled, blown-out textures there (a UHD 620 player's pictures, both paths). Such a "rtv" becomes "auto" once;
+// Fast chosen again afterwards stays. Without the setting in the file it reads "auto" too, so the menu names it.
+// Does nothing while the command line sets it (a test run), when the file doesn't exist, or where the setting
+// doesn't exist (the native renderer, Linux: the update waits for a start that has it). Call in OnPreSetup right
+// after LoadChosenGpuPlugin (the setting belongs to the Xenos plugin), with the game's settings file.
+void UpdateOldSettings(const std::filesystem::path& settings_path);
+
 // An HD texture pack for the game: <Documents>\Skylanders\Textures\<game> (beside the figure
 // pictures, Pictures\<game>), used when that folder exists and texture_replace_dir isn't set
 // otherwise. A pack is the rexglue-sdk's <hash>.dds files: the textures texture_dump_dir writes,
-// made bigger (e.g. 4x by an AI upscaler) in the same block format. Then the button prompts
+// made bigger (e.g. 4x by an AI upscaler) in the same block format. hd_textures = false in the
+// settings file turns it off; the menus have no row for it. Then the button prompts
 // (button_prompts.h), when they are on. Call from OnPostSetup.
 void UseTexturePack(const std::filesystem::path& user_data_root, std::string_view game);
-
-// The F4 > Grafik row that switches the pack off and on (hd_textures, default on; read at start,
-// so it takes effect when the game starts again). Every game's graphics page has it.
-Setting HdTexturesSetting();
 
 void WriteSettingsSchemaIfRequested(rex::RuntimeConfig& config,
                                     const std::function<std::vector<SettingsPage>()>& pages,

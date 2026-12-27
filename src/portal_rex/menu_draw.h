@@ -6,11 +6,16 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include <imgui.h>
+
+namespace skylanders {
+struct FigureImage;  // portal_menu.h
+}  // namespace skylanders
 
 namespace skylanders::menu_draw {
 
@@ -59,8 +64,9 @@ float CapCentredY(float centre_y, float size);
 void GradientRect(ImDrawList* dl, ImVec2 a, ImVec2 b, ImU32 top, ImU32 bottom, float rounding,
                   ImDrawFlags flags = 0);
 
-// The menus' panel: slightly see-through dark blue, a magic glow from the top, a gold frame.
-void DrawPanel(ImDrawList* dl, ImVec2 p0, ImVec2 p1);
+// The menus' panel: slightly see-through dark blue, a magic glow from the top, a gold frame. `glow` false: without the glow,
+// for something as small as a card (it would shine out at the top).
+void DrawPanel(ImDrawList* dl, ImVec2 p0, ImVec2 p1, bool glow = true);
 
 // Which input the hints show (SwapForceRecomp #63): the keyboard's keys after a key, the
 // controller's buttons after a pad button, cross-fading in a quarter second. The menus say what
@@ -77,14 +83,32 @@ float HintWidth(std::string_view glyph, std::string_view label, bool round, std:
 // on-screen controls a menu is open. Hint() calls it; menus with their own hint drawing can too.
 void TouchHint(ImVec2 a, ImVec2 b, std::string_view glyph);
 
+// A row of tabs from `a` to `right`, 46 high (the portal menu's categories, the settings pages;
+// portal/tab_row.h, SkylandersCoreOfLight #201): full size when all fit, else smaller type, else a
+// window that holds the chosen tab with an arrow at each end that has more. `first` keeps the
+// window from frame to frame. Returns the tab clicked this frame (on an arrow: the next hidden tab
+// that way) when `clickable`, else -1.
+int DrawTabRow(ImDrawList* dl, ImVec2 a, float right, const std::vector<std::string>& titles, size_t active,
+               size_t& first, bool clickable);
+
 // The game's picture for an art key (portal_menu.h SetArtImageProvider) as a texture, kept once
 // made; a null id while there is none (yet). Lives in portal_menu.cpp, which owns the textures.
 ImTextureID GameArtTexture(const std::string& key);
+// The picture itself, to measure it; null while there is none (yet).
+std::shared_ptr<const FigureImage> GameArtImage(const std::string& key);
+
+// A figure's picture (portal_menu.h SetFigureImageProvider) by its id and variant as a texture, the same one the
+// menus show; a null id while there is none (yet). Lives in portal_menu.cpp too.
+ImTextureID FigurePictureTexture(uint16_t id, uint16_t variant);
 
 // The menus' stone frame (morpheus284's card rim from Core of Light, CC BY 4.0, built into the program) as a texture,
 // with its size in pixels; a null id when it couldn't be made (DrawPanel then keeps the gold rim alone). Lives in
 // portal_menu.cpp, which owns the textures.
 ImTextureID MenuFrameTexture(ImVec2& size);
+
+// The settings' example of the resolution's steps (assets/setting_resolution.png: 1x to 4x, two by two) as a texture; a
+// null id when it couldn't be made. Lives in portal_menu.cpp too.
+ImTextureID ResolutionStepsTexture();
 
 // A list's first shown row. The mouse wheel (when `wheel_on`) moves it a row per notch and leaves
 // the chosen row where it is; it follows the chosen row only when that changes (the keys, the pad),
@@ -98,20 +122,6 @@ void ScrollList(size_t& first, size_t& followed, float& wheel, size_t chosen, si
 // `pitch` pixels, like a phone's list. While a drag moves the list the hovered row doesn't pull it back. UI thread.
 void ScrollList(size_t& first, size_t& followed, float& wheel, size_t chosen, size_t visible,
                 size_t total, bool wheel_on, ImVec2 a, ImVec2 b, float pitch);
-
-// A list that a finger scrolls like a phone's: it follows the finger pixel by pixel, glides on after a flick and
-// doesn't change the choice while it moves (a tap chooses, Tapped). A new choice (the pad, the keys) is scrolled
-// into view; the mouse wheel moves it a row a notch. Belongs to the list; reset it ({}) to go back to the top.
-struct ListScroll {
-  float pos = 0.0f;            // pixels the list is scrolled down
-  float velocity = 0.0f;       // pixels per second it still glides
-  size_t followed = SIZE_MAX;  // the choice last scrolled into view
-};
-
-// This frame's scroll of a list of `total` rows `pitch` pixels apart (a row and its gap) in the area [a, b];
-// `chosen` is the chosen row, `on` whether the list takes input now. Returns the first row to draw: row i is at
-// a.y + i * pitch - s.pos (clip the drawing to the area). UI thread.
-size_t ScrollRows(ListScroll& s, size_t chosen, size_t total, float pitch, ImVec2 a, ImVec2 b, bool on);
 
 // The mouse moved over [a, b] (and a list's area [list_a, list_b], when given): what was under it becomes the
 // choice. Not for a finger: touches choose by a tap, so that scrolling doesn't. UI thread.

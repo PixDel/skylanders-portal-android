@@ -585,8 +585,10 @@ void EncodeBlock(const uint8_t (&px)[16][4], uint8_t* out) {
   for (int i = 0; i < 6; ++i) out[2 + i] = uint8_t(alpha_bits >> (8 * i));
 
   int hi = -1, lo = -1, hi_l = -1, lo_l = 1 << 30;
+  // Colours nobody sees don't count, unless the whole block is like that: then they still mix into its neighbours' edge.
+  const bool unseen = a0 <= 8;
   for (int i = 0; i < 16; ++i) {
-    if (px[i][3] <= 8) continue;
+    if (px[i][3] <= 8 && !unseen) continue;
     const int l = 2 * px[i][0] + 4 * px[i][1] + px[i][2];
     if (l > hi_l) hi_l = l, hi = i;
     if (l < lo_l) lo_l = l, lo = i;
@@ -692,23 +694,29 @@ std::vector<uint8_t> DrawPromptIcon(PromptStyle style, PromptButton button, int 
 }
 
 std::vector<uint8_t> EncodeDdsDxt5(const std::vector<uint8_t>& rgba, int size) {
-  if (size < 1 || (size & (size - 1)) != 0 || rgba.size() != size_t(size) * size * 4) return {};
+  if (size < 1 || (size & (size - 1)) != 0) return {};
+  return EncodeDdsDxt5(rgba, size, size);
+}
+
+std::vector<uint8_t> EncodeDdsDxt5(const std::vector<uint8_t>& rgba, int width, int height) {
+  if (width < 1 || height < 1 || rgba.size() != size_t(width) * height * 4) return {};
+  if ((width % 4 || height % 4) && (width != height || width > 2)) return {};
   int mips = 1;
-  for (int s = size; s > 1; s /= 2) ++mips;
+  for (int s = std::max(width, height); s > 1; s /= 2) ++mips;
   std::vector<uint8_t> out;
-  PutDdsHeader(out, size, size, mips, true);
+  PutDdsHeader(out, width, height, mips, true);
 
   std::vector<uint8_t> level = rgba;
-  for (int s = size; s >= 1; s /= 2) {
-    const int blocks = std::max(1, s / 4);
-    for (int by = 0; by < blocks; ++by) {
-      for (int bx = 0; bx < blocks; ++bx) {
+  int w = width, h = height;
+  for (int m = 0; m < mips; ++m) {
+    for (int by = 0; by < (h + 3) / 4; ++by) {
+      for (int bx = 0; bx < (w + 3) / 4; ++bx) {
         uint8_t px[16][4] = {};
         for (int y = 0; y < 4; ++y) {
           for (int x = 0; x < 4; ++x) {
             const int sx = bx * 4 + x, sy = by * 4 + y;
-            if (sx >= s || sy >= s) continue;
-            std::memcpy(px[y * 4 + x], &level[(size_t(sy) * s + sx) * 4], 4);
+            if (sx >= w || sy >= h) continue;
+            std::memcpy(px[y * 4 + x], &level[(size_t(sy) * w + sx) * 4], 4);
           }
         }
         uint8_t block[16];
@@ -716,9 +724,11 @@ std::vector<uint8_t> EncodeDdsDxt5(const std::vector<uint8_t>& rgba, int size) {
         out.insert(out.end(), block, block + 16);
       }
     }
-    if (s == 1) break;
+    if (m + 1 == mips) break;
     int nw, nh;
-    level = HalfSize(level, s, s, nw, nh);
+    level = HalfSize(level, w, h, nw, nh);
+    w = nw;
+    h = nh;
   }
   return out;
 }

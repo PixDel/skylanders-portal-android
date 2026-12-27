@@ -12,9 +12,11 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -47,11 +49,14 @@
 #include <rex/ui/keybinds.h>
 #include <rex/ui/windowed_app_context.h>
 
+#include "portal/setting_look.h"
 #include "portal_rex/input_pictures.h"
 #include "portal_rex/menu_draw.h"
+#include "portal_rex/portal_look.h"
 #include "portal_rex/portal_menu_input.h"
 #include "portal_rex/problem_note.h"
 #include "portal_rex/settings_file.h"
+#include "portal_rex/settings_schema.h"
 
 // The game's volume, 0-100 % (SwapForceRecomp #68: only Windows' mixer could turn a game down): the
 // SDK's output gain (rexglue-sdk downmix.h SetOutputGain, which nothing else sets), applied at the
@@ -206,7 +211,7 @@ void Merge(Actions& into, const Actions& from) {
 // Shared by every menu instance: the pages and what was changed this session.
 struct SettingsState {
   // The pages as the menu lists them: all_pages without the rows whose shown_by cvar is off,
-  // rebuilt each time the menu opens.
+  // rebuilt each time the menu opens and when such a cvar changes in it.
   std::vector<SettingsPage> pages;
   std::vector<SettingsPage> all_pages;
   std::filesystem::path config_path;
@@ -218,6 +223,18 @@ struct SettingsState {
   bool trimmed = false;  // started by the launcher: graphics and start-up settings left out
 };
 SettingsState g_state;  // UI thread only
+void ListPages();
+bool CvarOn(const char* name);
+// Whether each row with a shown_by cvar is listed, in all_pages' order.
+std::vector<bool> ListedNow() {
+  std::vector<bool> listed;
+  for (const SettingsPage& page : g_state.all_pages) {
+    for (const Setting& s : page.settings) {
+      if (!s.shown_by.empty()) listed.push_back(CvarOn(s.shown_by.c_str()));
+    }
+  }
+  return listed;
+}
 ControllerPicture g_picture;  // UI thread only
 
 // What the menu was opened with: the keyboard (F4) or a controller's buttons. UI thread only.
@@ -397,13 +414,13 @@ SettingsPage KeyboardPage() {
     s.cvar = row.cvar;
     s.en = row.en;
     s.de = row.de;
-    s.help_en = "The key that plays this controller button.\n"
-                "A (or a click), then the key you want.\n"
+    s.help_en = "The key for this controller button.\n"
+                "Press A (or click), then the key you want.\n"
                 "Esc: keeps the old one.\n"
                 "Delete: puts the default back.\n"
                 "\n"
                 "Y saves.";
-    s.help_de = "Die Taste, die diese Controller-Taste spielt.\n"
+    s.help_de = "Die Taste f\xC3\xBCr diese Controller-Taste.\n"
                 "A (oder ein Klick), dann die gew\xC3\xBC" "nschte Taste dr\xC3\xBC" "cken.\n"
                 "Esc: l\xC3\xA4sst die alte.\n"
                 "Entf: holt die Standardtaste zur\xC3\xBC" "ck.\n"
@@ -416,10 +433,10 @@ SettingsPage KeyboardPage() {
   if (page.settings.empty()) return page;
   // Every key back to its default at once (SwapForceRecomp #66), saved with Y like a single one.
   Setting reset;
-  reset.en = "Put every key back";
+  reset.en = "Reset all keys";
   reset.de = "Alle Tasten zur\xC3\xBC" "cksetzen";
-  reset.help_en = "Every key on this page back to the one it had at first. Y saves, B leaves them as they were.";
-  reset.help_de = "Alle Tasten dieser Seite wieder auf die, die sie am Anfang hatten. Y speichert, B l\xC3\xA4sst "
+  reset.help_en = "Puts every key on this page back to its default. Y saves, B leaves them as they were.";
+  reset.help_de = "Setzt alle Tasten dieser Seite auf den Standard zur\xC3\xBC" "ck. Y speichert, B l\xC3\xA4sst "
                   "sie, wie sie waren.";
   reset.keep_open = true;
   reset.action = [] {
@@ -463,11 +480,11 @@ SettingsPage ControllerPage() {
     s.en = "Button layout";
     s.de = "Tastenbelegung";
     s.help_en = "Xbox: buttons by position, the bottom one confirms (as on an Xbox controller).\n"
-                "Nintendo: on a Nintendo controller the buttons by their labels: the right one (A) confirms, the "
+                "Nintendo: on a Nintendo controller, buttons by their labels: the right one (A) confirms, the "
                 "bottom one (B) goes back, in the game and in these menus. Other controllers stay as they are.\n"
                 "The Nintendo button pictures follow when the game starts again.";
     s.help_de = "Xbox: die Tasten nach ihrer Lage, die untere best\xC3\xA4tigt (wie auf einem Xbox-Controller).\n"
-                "Nintendo: auf einem Nintendo-Controller die Tasten nach ihrer Beschriftung: die rechte (A) "
+                "Nintendo: auf einem Nintendo-Controller die Tasten nach ihrer Beschriftung: Die rechte (A) "
                 "best\xC3\xA4tigt, die untere (B) geht zur\xC3\xBC" "ck, im Spiel und in diesen Men\xC3\xBCs. Andere "
                 "Controller bleiben, wie sie sind.\n"
                 "Die Nintendo-Tastenbilder folgen beim n\xC3\xA4" "chsten Spielstart.";
@@ -481,15 +498,15 @@ SettingsPage ControllerPage() {
     s.en = row.en;
     s.de = row.de;
     s.help_en = "What this button does in the game.\n"
-                "As printed: its own job.\n"
+                "Normal: its own job.\n"
                 "Another button: that button's job, e.g. RB on B for the ability; B keeps its own.\n"
                 "Nothing: the button does nothing.";
     s.help_de = "Was diese Taste im Spiel macht.\n"
-                "Wie aufgedruckt: ihre eigene Aufgabe.\n"
-                "Eine andere Taste: deren Aufgabe, z. B. RB auf B f\xC3\xBCr die F\xC3\xA4higkeit; B "
-                "beh\xC3\xA4lt seine eigene.\n"
+                "Normal: ihre eigene Aufgabe.\n"
+                "Eine andere Taste: deren Aufgabe, z. B. RB auf B f\xC3\xBCr die F\xC3\xA4higkeit; B beh\xC3\xA4lt "
+                "seine eigene.\n"
                 "Nichts: Die Taste macht nichts.";
-    s.options = {{"", "As printed", "Wie aufgedruckt"}, {"a", "A", "A"}, {"b", "B", "B"},
+    s.options = {{"", "Normal", "Normal"}, {"a", "A", "A"}, {"b", "B", "B"},
                  {"x", "X", "X"}, {"y", "Y", "Y"}, {"lb", "LB", "LB"}, {"rb", "RB", "RB"},
                  {"lt", "LT", "LT"}, {"rt", "RT", "RT"}, {"ls", "L3", "L3"}, {"rs", "R3", "R3"},
                  {"off", "Nothing", "Nichts"}};
@@ -594,6 +611,10 @@ std::string KeyLabel(const std::string& key) {
   if (key == "Right") return Tr("Right", "Pfeil rechts");
   if (key == "Control") return Tr("Ctrl", "Strg");
   if (key == "Shift") return Tr("Shift", "Umschalt");
+  // Mouse buttons (the SDK's bind names, keybind_x "L,LMB" since 2026-12-15).
+  if (key == "LMB") return Tr("Left click", "Linksklick");
+  if (key == "RMB") return Tr("Right click", "Rechtsklick");
+  if (key == "MMB") return Tr("Middle click", "Mittelklick");
   return key;
 }
 
@@ -659,9 +680,18 @@ rex::ui::VirtualKey VirtualKeyOf(ImGuiKey key) {
   }
 }
 
-// One colour per button setting (or entry) on the controls page's pictures.
+// One colour per button setting (or entry) on the controls page's pictures: as many as a page has of them (seven with
+// Gather players), each readable on the white controller and on the dark blue.
 constexpr ImU32 kColours[] = {IM_COL32(244, 196, 84, 255), IM_COL32(90, 200, 255, 255),
-                              IM_COL32(120, 220, 130, 255), IM_COL32(240, 120, 200, 255)};
+                              IM_COL32(120, 220, 130, 255), IM_COL32(240, 120, 200, 255),
+                              IM_COL32(232, 84, 66, 255), IM_COL32(150, 116, 255, 255),
+                              IM_COL32(20, 160, 150, 255), IM_COL32(176, 124, 80, 255)};
+constexpr ImU32 kNoButtonColour = IM_COL32(112, 124, 160, 255);  // a function that is off: nothing on the picture
+
+// The new look's sizes (1080p units): the explanation's letters; the smallest ones for it, the choices, the notes and the
+// lines beside the pictures (a text that doesn't fit gets more room or fewer words instead); the list's row and heading.
+constexpr float kHelpSize = 21, kSmallest = 19, kRowHeight = 58, kHeadingHeight = 44;
+float SmallText() { return S(NewLook() ? kSmallest : 18); }
 
 bool CvarOn(const char* name) {
   const std::string v = rex::cvar::GetFlagByName(name);
@@ -794,6 +824,7 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
       HandleInput(ReadActions());
     }
     if (done_) return;
+    ListAgain();
 
     ImGui::SetNextWindowPos({0, 0});
     ImGui::SetNextWindowSize(io.DisplaySize);
@@ -808,24 +839,72 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const int first_vertex = dl->VtxBuffer.Size;
     const float W = io.DisplaySize.x, H = io.DisplaySize.y;
-    dl->AddRectFilled({0, 0}, {W, H}, Rgba(6, 10, 30, 120));
-    const ImVec2 p0{W * 0.06f, H * 0.07f}, p1{W * 0.94f, H * 0.93f};
-    DrawPanel(dl, p0, p1);
-    OutlinedLabel(dl, TitleFont(), S(46), {p0.x + S(38), p0.y + S(20)}, kGold,
-                  Tr("SETTINGS", "EINSTELLUNGEN"), S(2.5f));
-    DrawTabs(dl, {p0.x + S(38), p0.y + S(100)}, p1.x - S(38));
-    const float list_right = p0.x + (p1.x - p0.x) * 0.60f;
-    DrawRows(dl, {p0.x + S(38), p0.y + S(168)}, {list_right, p1.y - S(86)});
-    DrawInfo(dl, {list_right + S(30), p0.y + S(168)}, {p1.x - S(38), p1.y - S(86)});
-    DrawFooter(dl, p0, p1);
-    if (confirm_) DrawConfirm(dl, p0, p1);
-    if (ask_) DrawAsk(dl, p0, p1);
+    // In the new look the tabs stand where the title is, the word for the menu at the right, as the portal menu's player.
+    const bool classic = !NewLook();
+    const char* title = Tr("Settings", "Einstellungen");
+    const MenuPage page = DrawMenuPage(dl, W, H, classic ? title : "", W);
+    float top = page.a.y;
+    if (classic) {
+      DrawTabs(dl, page.a, page.b.x);
+      top += S(68);
+    } else {
+      DrawWordTabs(dl, page, title);
+    }
+    const float list_right = page.a.x + (page.b.x - page.a.x) * 0.60f;
+    if (!classic && list_right - page.a.x < S(700)) {
+      // A narrow window has no room for a name, its value and the explanation in one line: that goes under the list. It
+      // gets the height the page's longest text needs, so the list stays as it is from row to row; the list keeps a
+      // heading and three rows, and only a text that is too long for that in the smallest letters takes more.
+      const float whole = page.b.y - top, width = page.b.x - page.a.x;
+      const auto leaving = [&](int rows) { return whole - S(kHeadingHeight + kRowHeight * float(rows) + 13); };
+      float info = whole * 0.52f;
+      if (const SettingsPage* shown = Page()) {
+        for (const Setting& s : shown->settings) {
+          info = std::max(info, std::min(InfoHeight(s, width, S(kHelpSize)), leaving(3)));
+        }
+      }
+      if (const Setting* s = Selected()) {
+        info = std::max(info, std::min(InfoHeight(*s, width, S(kSmallest)), leaving(1)));
+      }
+      const float split = page.b.y - info;
+      DrawRows(dl, {page.a.x, top}, {page.b.x - S(20), split - S(12)});
+      DrawInfo(dl, {page.a.x, split}, page.b);
+    } else {
+      DrawRows(dl, {page.a.x, top}, {list_right, page.b.y});
+      DrawInfo(dl, {list_right + S(classic ? 30 : 46), top}, page.b);
+    }
+    DrawFooter(dl, page);
+    if (confirm_) DrawConfirm(dl, {0, 0}, {W, H});
+    if (ask_) DrawAsk(dl, {0, 0}, {W, H});
     FadeVertices(dl, first_vertex,
                  std::chrono::duration<float>(Clock::now() - open_time_).count() / 0.15f);
     ImGui::End();
   }
 
  private:
+  // A setting other rows are listed by has changed (Show cheats): they come or go now, the choice stays on its row.
+  void ListAgain() {
+    if (ask_ || !listen_cvar_.empty()) return;
+    std::vector<bool> listed = ListedNow();
+    if (listed == listed_) return;
+    listed_ = std::move(listed);
+    const SettingsPage* const page = Page();
+    const Setting* const chosen = Selected();
+    const std::string title = page ? page->en : std::string();
+    const std::string cvar = chosen ? chosen->cvar : std::string(), name = chosen ? chosen->en : std::string();
+    ListPages();
+    for (size_t p = 0; p < g_state.pages.size(); ++p) {
+      if (g_state.pages[p].en != title) continue;
+      page_ = p;
+      const std::vector<Setting>& rows = g_state.pages[p].settings;
+      for (size_t r = 0; r < rows.size(); ++r) {
+        if (rows[r].cvar == cvar && rows[r].en == name) row_ = r;
+      }
+    }
+    if (const SettingsPage* now = Page()) row_ = std::min(row_, now->settings.size() - 1);
+    followed_row_ = SIZE_MAX;
+  }
+
   const SettingsPage* Page() const {
     if (g_state.pages.empty()) return nullptr;
     return &g_state.pages[std::min(page_, g_state.pages.size() - 1)];
@@ -841,7 +920,7 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
     Actions actions;
     bool released = true;
     for (const menu_input::ConnectedDevice& device : menu_input::ConnectedDevices()) {
-      if (!device.pollable) continue;
+      if (!device.pollable || device.guest) continue;  // the co-op guest steers none of the host's screens
       const auto pad = menu_input::ReadPad(device.id);
       if (!pad) continue;
       released = released && PadReader::Released(*pad);
@@ -914,6 +993,10 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
       auto before = g_state.before.find(cvar);
       if (before != g_state.before.end() && SameValue(value, before->second)) continue;
       if (StoreSetting(g_state.config_path, cvar, value)) {
+        // A problem that began with a changed setting is in the report then (SessionSummary's last events).
+        REXLOG_INFO("Settings menu: {} {} -> {}", cvar,
+                    before != g_state.before.end() ? SettingForLog(cvar, before->second) : std::string("?"),
+                    SettingForLog(cvar, value));
         g_state.stored[cvar] = value;
         wrote = true;
       }
@@ -987,7 +1070,8 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
     if (a.prev_page || a.next_page) {
       page_ = (page_ + pages + (a.next_page ? 1 : -1)) % pages;
       row_ = 0;
-      scroll_ = {};  // the new page from its top
+      scroll_ = 0;  // the new page from its top
+      followed_row_ = SIZE_MAX;
     }
     const SettingsPage* page = Page();
     const size_t rows = page ? page->settings.size() : 0;
@@ -1036,6 +1120,11 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
     if (a.back) listen_cvar_.clear();
   }
 
+  static setting_look::Look LookOf(const Setting& s) { return setting_look::LookOf(s.cvar, s.en); }
+
+  // An action row that opens something; the others ask first and quit or restart, or change rows of this page.
+  static bool Opens(const Setting& s) { return s.action && !s.keep_open && s.confirm_en.empty(); }
+
   static bool Enabled(const Setting& s) {
     return !s.launcher_only && (s.enabled_by.empty() || CvarOn(s.enabled_by.c_str()));
   }
@@ -1055,7 +1144,7 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
     if (options.empty()) return;
     const int n = int(options.size());
     const int index = IndexOf(s);
-    const int next = index < 0 ? 0 : (index + delta + n) % n;
+    const int next = index < 0 ? std::max(0, delta - 1) % n : (index + delta + n) % n;  // from no value: the first, forward
     const std::string& value = options[size_t(next)].value;
     // Applied now (where the setting allows it) but saved only with Y.
     if (s.preset) {
@@ -1114,11 +1203,11 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
 
   // An action row's question: yes or no.
   void DrawAsk(ImDrawList* dl, ImVec2 p0, ImVec2 p1) {
-    dl->AddRectFilled(p0, p1, Rgba(4, 6, 20, 170), S(28));
+    dl->AddRectFilled(p0, p1, Rgba(4, 6, 20, 170));
     const float w = std::min(S(760), p1.x - p0.x - S(40)), h = S(300);
     const ImVec2 c{(p0.x + p1.x) / 2, (p0.y + p1.y) / 2};
     const ImVec2 a{c.x - w / 2, c.y - h / 2}, b{c.x + w / 2, c.y + h / 2};
-    DrawPanel(dl, a, b);
+    NewLook() ? DrawWindow(dl, a, b) : DrawPanel(dl, a, b);
     OutlinedLabel(dl, TitleFont(), S(36), {a.x + S(36), a.y + S(28)}, kGold, Tr(ask_en_, ask_de_),
                   S(2));
     const char* options[2] = {Tr("Yes", "Ja"), Tr("No", "Nein")};
@@ -1139,8 +1228,7 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
         }
       }
       const bool active = i == ask_choice_;
-      dl->AddRectFilled(r0, r1, active ? Rgba(255, 255, 255, 52) : Rgba(255, 255, 255, 14), S(14));
-      if (active) dl->AddRect(r0, r1, kGold, S(14), 0, S(3));
+      DrawListRow(dl, r0, r1, active);
       Label(dl, BoldFont(), S(23), {r0.x + S(22), r0.y + S(15)}, active ? kGold : kWhite,
             options[i]);
       y += S(72);
@@ -1149,11 +1237,11 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
 
   // Unsaved changes when leaving: save, don't save, or back to the menu.
   void DrawConfirm(ImDrawList* dl, ImVec2 p0, ImVec2 p1) {
-    dl->AddRectFilled(p0, p1, Rgba(4, 6, 20, 170), S(28));
+    dl->AddRectFilled(p0, p1, Rgba(4, 6, 20, 170));
     const float w = std::min(S(760), p1.x - p0.x - S(40)), h = S(420);
     const ImVec2 c{(p0.x + p1.x) / 2, (p0.y + p1.y) / 2};
     const ImVec2 a{c.x - w / 2, c.y - h / 2}, b{c.x + w / 2, c.y + h / 2};
-    DrawPanel(dl, a, b);
+    NewLook() ? DrawWindow(dl, a, b) : DrawPanel(dl, a, b);
     OutlinedLabel(dl, TitleFont(), S(36), {a.x + S(36), a.y + S(28)}, kGold,
                   Tr("Save changes?", "\xC3\x84nderungen speichern?"), S(2));
     Label(dl, BoldFont(), S(21), {a.x + S(36), a.y + S(88)}, kDim,
@@ -1175,86 +1263,143 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
         }
       }
       const bool active = i == confirm_choice_;
-      dl->AddRectFilled(r0, r1, active ? Rgba(255, 255, 255, 52) : Rgba(255, 255, 255, 14), S(14));
-      if (active) dl->AddRect(r0, r1, kGold, S(14), 0, S(3));
+      DrawListRow(dl, r0, r1, active);
       Label(dl, BoldFont(), S(23), {r0.x + S(22), r0.y + S(15)}, active ? kGold : kWhite,
             options[i]);
       y += S(72);
     }
   }
 
+  // The pages' tabs (DrawTabRow: smaller, then scrolling when they don't fit; before, the ones past the edge were left
+  // out, the chosen one too).
   void DrawTabs(ImDrawList* dl, ImVec2 a, float right) {
-    float x = a.x;
-    const float h = S(46);
-    for (size_t i = 0; i < g_state.pages.size(); ++i) {
-      const std::string& title = Tr(g_state.pages[i].en, g_state.pages[i].de);
-      const ImVec2 ts = TextSize(BoldFont(), S(22), title);
-      const ImVec2 t0{x, a.y}, t1{x + ts.x + S(40), a.y + h};
-      if (t1.x > right) break;
-      const bool active = i == page_;
-      dl->AddRectFilled(t0, t1, active ? kGold : Rgba(255, 255, 255, 26), S(23));
-      if (active) dl->AddRect(t0, t1, Rgba(255, 240, 190), S(23), 0, S(2));
-      Label(dl, BoldFont(), S(22), {t0.x + S(20), CapCentredY(t0.y + h / 2, S(22))},
-            active ? kInk : kDim, title);
-      if (!confirm_ && !ask_ && ImGui::GetFrameCount() != dialog_tap_frame_ && ImGui::IsMouseHoveringRect(t0, t1) &&
-          ImGui::IsMouseClicked(0)) {
-        page_ = i;
-        row_ = 0;
-        scroll_ = {};  // the new page from its top
-      }
-      x = t1.x + S(12);
+    std::vector<std::string> titles;
+    titles.reserve(g_state.pages.size());
+    for (const auto& page : g_state.pages) titles.emplace_back(Tr(page.en, page.de));
+    if (const int t = DrawTabRow(dl, a, right, titles, page_, page_first_, !confirm_ && !ask_); t >= 0) {
+      page_ = size_t(t);
+      row_ = scroll_ = 0;
+      followed_row_ = SIZE_MAX;  // follow the choice again
     }
   }
 
+  // The new look: plain words between the two buttons that turn them.
+  void DrawWordTabs(ImDrawList* dl, const MenuPage& page, const char* title) {
+    std::vector<std::string> titles;
+    titles.reserve(g_state.pages.size());
+    for (const auto& p : g_state.pages) titles.emplace_back(Tr(p.en, p.de));
+    const float ty = S(68), size = S(29), mid = ty + size * 0.85f;
+    const ImU32 grey = Rgba(50, 74, 124);
+    const float glyph = HintWidth("LB", "", false, "Q") - S(10);
+    const ImVec2 ts = TextSize(BoldFont(), S(25), title);
+    Hint(dl, {page.a.x, mid - S(15)}, "LB", grey, "", false, "Q");
+    float end = 0;
+    if (const int t = DrawPlainTabs(dl, {page.a.x + glyph, ty}, page.b.x - ts.x - S(60) - glyph, size, titles, page_,
+                                    page_first_, !confirm_ && !ask_, &end);
+        t >= 0) {
+      page_ = size_t(t);
+      row_ = scroll_ = 0;
+      followed_row_ = SIZE_MAX;  // follow the choice again
+    }
+    Hint(dl, {end + S(26), mid - S(15)}, "RB", grey, "", false, "E");
+    OutlinedLabel(dl, BoldFont(), S(25), {page.b.x - ts.x, CapCentredY(mid, S(25))}, kWhite, title, S(1.5f));
+  }
+
   void DrawRows(ImDrawList* dl, ImVec2 a, ImVec2 b) {
+    const bool classic = !NewLook();
     const SettingsPage* page = Page();
     if (!page) return;
-    const float row_h = S(64), gap = S(8);
-    const float pitch = row_h + gap;
-    // A finger drags the rows like a phone's list and a tap chooses one (Android's touch screen; the mouse too).
-    const size_t first = ScrollRows(scroll_, row_, page->settings.size(), pitch, a, b,
-                                    !confirm_ && !ask_ && listen_cvar_.empty());
-    dl->PushClipRect({a.x - S(4), a.y}, {b.x + S(4), b.y}, true);
-    struct ClipPop {
-      ImDrawList* dl;
-      ~ClipPop() { dl->PopClipRect(); }
-    } clip_pop{dl};
-    for (size_t i = first; i < page->settings.size(); ++i) {
+    const float row_h = S(classic ? 64 : kRowHeight), gap = S(classic ? 8 : 0), heading_h = S(kHeadingHeight);
+    // The headings (new look): how many the page has, and the one above a row.
+    const auto look = [&](size_t i) { return LookOf(page->settings[i]); };
+    const size_t count = page->settings.size();
+    std::vector<float> heights(count, row_h + gap);
+    for (size_t i = 0; !classic && i < count; ++i) {
+      if (setting_look::HeadingAbove(i, count, look)) heights[i] += heading_h;
+    }
+    const float list_h = b.y - a.y + gap;
+    // The chosen row stays in view when it changes, then the wheel and the ends (ScrollList).
+    if (followed_row_ != row_) {
+      followed_row_ = row_;
+      scroll_ = std::max(std::min(scroll_, row_), setting_look::FirstShowing(heights, row_, list_h));
+    }
+    const size_t last_first = setting_look::FirstShowing(heights, count - 1, list_h);
+    ScrollList(scroll_, followed_row_, wheel_, row_, 1, last_first + 1, !confirm_ && !ask_ && listen_cvar_.empty(), a, b,
+               row_h + gap);
+    const size_t visible = setting_look::RowsFitting(heights, scroll_, list_h);
+    float next_y = a.y;
+    for (size_t i = scroll_; i < page->settings.size() && i < scroll_ + visible; ++i) {
       const Setting& s = page->settings[i];
-      const ImVec2 r0{a.x, a.y + float(i) * pitch - scroll_.pos}, r1{b.x, r0.y + row_h};
-      if (r0.y >= b.y) break;
+      const auto heading = classic ? setting_look::kNoHeading : setting_look::HeadingAbove(i, count, look);
+      if (heading) {
+        const setting_look::Heading& words = setting_look::kHeadings[heading];
+        OutlinedLabel(dl, BoldFont(), S(20), {a.x + S(20), next_y + (i > scroll_ ? S(13) : S(4))}, Rgba(143, 182, 234),
+                      Tr(words.en, words.de), S(1.2f));
+        next_y += heading_h;
+      }
+      const ImVec2 r0{a.x, next_y}, r1{b.x, r0.y + row_h};
+      next_y += row_h + gap;
+      // The middle of what a row shows: the stone bar's inside sits a little above the bar's own middle.
+      const float row_mid = r0.y + (classic ? row_h / 2 : S(27.5f));
       const bool active = i == row_;
-      if (!confirm_ && !ask_) {
-        if (MouseHovers(r0, r1, a, b)) row_ = i;
-        if (!confirm_ && !ask_ && ImGui::GetFrameCount() != dialog_tap_frame_ && OverRow(r0, r1, a, b) && Tapped()) row_ = i;  // a tap on the row chooses it (its help shows)
+      if (!confirm_ && !ask_ && ImGui::IsMouseHoveringRect(r0, r1) &&
+          (ImGui::GetIO().MouseDelta.x != 0.0f || ImGui::GetIO().MouseDelta.y != 0.0f)) {
+        row_ = i;
       }
       const bool enabled = Enabled(s);
-      const ImU32 greyed = Rgba(255, 255, 255, 90);
+      // Readable on the blue row too, and over the game's picture; not see-through there: the words' dark edge would
+      // darken them.
+      const ImU32 greyed = active ? Rgba(190, 204, 232) : classic ? Rgba(255, 255, 255, 90) : Rgba(146, 158, 192);
       // The row as a tile (the owner 2026-11-18 with the stone frame: the tiles and arrows a little nicer, not too
       // much): lighter at the top with a fine highlight line; the chosen one in a soft gold glow under its gold rim.
-      GradientRect(dl, r0, r1, active ? Rgba(255, 255, 255, 64) : Rgba(255, 255, 255, 22),
-                   active ? Rgba(255, 255, 255, 30) : Rgba(255, 255, 255, 8), S(14), 0);
-      dl->AddLine({r0.x + S(14), r0.y + S(1.5f)}, {r1.x - S(14), r0.y + S(1.5f)},
-                  Rgba(255, 255, 255, active ? 70 : 26), S(1));
-      if (active) {
-        for (int g = 3; g >= 1; --g) {
-          const float o = S(2) * float(g);
-          dl->AddRect({r0.x - o, r0.y - o}, {r1.x + o, r1.y + o}, ((enabled ? kGold : greyed) & 0x00FFFFFFu) | (14u << 24),
-                      S(14) + o, 0, S(2));
+      if (classic) {
+        GradientRect(dl, r0, r1, active ? Rgba(255, 255, 255, 64) : Rgba(255, 255, 255, 22),
+                     active ? Rgba(255, 255, 255, 30) : Rgba(255, 255, 255, 8), S(14), 0);
+        dl->AddLine({r0.x + S(14), r0.y + S(1.5f)}, {r1.x - S(14), r0.y + S(1.5f)},
+                    Rgba(255, 255, 255, active ? 70 : 26), S(1));
+        if (active) {
+          for (int g = 3; g >= 1; --g) {
+            const float o = S(2) * float(g);
+            dl->AddRect({r0.x - o, r0.y - o}, {r1.x + o, r1.y + o}, ((enabled ? kGold : greyed) & 0x00FFFFFFu) | (14u << 24),
+                        S(14) + o, 0, S(2));
+          }
+          dl->AddRect(r0, r1, enabled ? kGold : greyed, S(14), 0, S(3));
         }
-        dl->AddRect(r0, r1, enabled ? kGold : greyed, S(14), 0, S(3));
+      } else if (active) {
+        DrawStoneRow(dl, r0, r1);
+      } else if (i > scroll_ && !heading && i != row_ + 1) {
+        dl->AddLine({r0.x + S(70), r0.y}, {r1.x - S(20), r0.y}, Rgba(130, 165, 240, 38), S(1));
+      }
+      // The same symbol again right under it says nothing: only the first of them has it.
+      const bool repeated = i > scroll_ && !heading && std::string_view(look(i).symbol) == look(i - 1).symbol;
+      if (!classic && !repeated) {
+        DrawSettingSymbol(dl, look(i).symbol, {r0.x + S(40), row_mid}, S(27),
+                          !enabled ? greyed : active ? kWhite : Rgba(176, 200, 240));
       }
       const std::string& label = Tr(s.en, s.de);
-      Label(dl, BoldFont(), S(23), {r0.x + S(22), r0.y + S(17)}, enabled ? kWhite : greyed, label);
+      const float label_x = S(classic ? 22 : 70);
+      float label_size = S(23);
+      if (!classic) {
+        const float room = r1.x - r0.x - label_x - S(18 + 400) - (Pending(s) ? S(20) : 0.0f);
+        while (label_size > S(15) && TextSize(BoldFont(), label_size, label).x > room) label_size -= S(1);
+      }
+      if (classic) {
+        Label(dl, BoldFont(), S(23), {r0.x + label_x, r0.y + S(17)}, enabled ? kWhite : greyed, label);
+      } else {
+        OutlinedLabel(dl, BoldFont(), label_size, {r0.x + label_x, CapCentredY(row_mid, label_size)},
+                      enabled ? kWhite : greyed, label, S(1));
+      }
       if (Pending(s)) {
-        const float lx = r0.x + S(30) + TextSize(BoldFont(), S(23), label).x;
-        dl->AddCircleFilled({lx, r0.y + row_h / 2}, S(6), kGold);
+        const float lx = r0.x + label_x + S(8) + TextSize(BoldFont(), label_size, label).x;
+        dl->AddCircleFilled({lx, row_mid}, S(6), kGold);
       }
       if (s.action) {
-        const char* go = Tr("Open", "\xC3\x96" "ffnen");
-        const ImVec2 ts = TextSize(BoldFont(), S(21), go);
-        Label(dl, BoldFont(), S(21), {r1.x - S(24) - ts.x, r0.y + S(19)}, kGold, go);
-        if (!confirm_ && !ask_ && ImGui::GetFrameCount() != dialog_tap_frame_ && OverRow(r0, r1, a, b) && Tapped()) {
+        if (Opens(s)) {
+          const char* go = Tr("Open", "\xC3\x96" "ffnen");
+          const ImVec2 ts = TextSize(BoldFont(), S(21), go);
+          Label(dl, BoldFont(), S(21), {r1.x - S(24) - ts.x, CapCentredY(row_mid, S(21))}, kGold, go);
+        }
+        if (!confirm_ && !ask_ && ImGui::GetFrameCount() != dialog_tap_frame_ && ImGui::IsMouseHoveringRect(r0, r1) && Tapped()) {
           RunAction(s);
           return;
         }
@@ -1270,15 +1415,18 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
           : index >= 0 ? Tr(options[size_t(index)].en, options[size_t(index)].de)
           : s.current ? std::string(Tr("Custom", "Eigene"))
                       : CurrentValue(s);
-      const float box_w = S(270);
-      const ImVec2 v0{r1.x - S(18) - box_w, r0.y + S(12)}, v1{r1.x - S(18), r1.y - S(12)};
+      const float box_w = S(classic ? 270 : 400);
+      const float inset = S(classic ? 12 : 9);
+      const ImVec2 v0{r1.x - S(18) - box_w, r0.y + inset}, v1{r1.x - S(18), r1.y - inset};
       // The value's box: deep blue, lighter at the top, with a fine blue rim (the stone frame's colour).
-      GradientRect(dl, v0, v1, active ? Rgba(30, 44, 104, 240) : Rgba(22, 30, 76, 170),
-                   active ? Rgba(10, 14, 40, 240) : Rgba(10, 14, 40, 150), S(20), 0);
-      dl->AddRect(v0, v1, active ? Rgba(130, 165, 240, 120) : Rgba(130, 165, 240, 45), S(20), 0, S(1.5f));
+      // The new look has the value plain on the row, its arrows on the chosen row and under the mouse.
+      if (classic) {
+        GradientRect(dl, v0, v1, active ? Rgba(30, 44, 104, 240) : Rgba(22, 30, 76, 170),
+                     active ? Rgba(10, 14, 40, 240) : Rgba(10, 14, 40, 150), S(20), 0);
+        dl->AddRect(v0, v1, active ? Rgba(130, 165, 240, 120) : Rgba(130, 165, 240, 45), S(20), 0, S(1.5f));
+      }
       // A short list shows where its value sits: a dot per choice under the value.
-      const bool dots = !s.key_bind && index >= 0 && options.size() >= 2 && options.size() <= 7;
-      const float lift = dots ? S(4) : 0.0f;
+      const bool dots = (classic || enabled) && !s.key_bind && index >= 0 && options.size() >= 2 && options.size() <= 7;
       // Long values get a smaller font so they stay between the arrows.
       float size = S(21);
       ImVec2 vs = TextSize(BoldFont(), size, value);
@@ -1286,10 +1434,13 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
         size -= S(1);
         vs = TextSize(BoldFont(), size, value);
       }
-      Label(dl, BoldFont(), size, {(v0.x + v1.x - vs.x) / 2, (v0.y + v1.y - vs.y) / 2 - lift},
-            !enabled ? greyed : active ? kGold : kWhite, value);
+      // New look: the value and its dots together in the middle, both well inside the chosen row's stone.
+      const float value_y = classic ? (v0.y + v1.y - vs.y) / 2 - (dots ? S(4) : 0.0f)
+                                    : CapCentredY(row_mid - (dots ? S(5) : 0.0f), size);
+      Label(dl, BoldFont(), size, {(v0.x + v1.x - vs.x) / 2, value_y},
+            !enabled ? greyed : active || !classic ? kGold : kWhite, value);
       if (dots && enabled) {
-        const float step = S(10), dy = v1.y - S(5);
+        const float step = S(10), dy = classic ? v1.y - S(5) : row_mid + S(10);
         const float x0 = (v0.x + v1.x) / 2 - step * float(options.size() - 1) / 2;
         for (size_t d = 0; d < options.size(); ++d) {
           const bool on = int(d) == index;
@@ -1302,10 +1453,10 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
       // mouse a little lighter.
       const ImU32 arrow = active ? kGold : Rgba(255, 255, 255, 110);
       const float br = S(13);
-      const float mid = (v0.y + v1.y) / 2;
-      for (int side = 0; side < 2; ++side) {
+      const bool arrows = classic || active || ImGui::IsMouseHoveringRect(v0, v1);
+      for (int side = 0; arrows && side < 2; ++side) {
         const float dir = side == 0 ? -1.0f : 1.0f;
-        const ImVec2 c{side == 0 ? v0.x + S(21) : v1.x - S(21), mid};
+        const ImVec2 c{side == 0 ? v0.x + S(21) : v1.x - S(21), row_mid};
         const bool hover = ImGui::IsMouseHoveringRect({c.x - br, c.y - br}, {c.x + br, c.y + br});
         dl->AddCircleFilled(c, br, Rgba(255, 255, 255, hover ? 44 : active ? 26 : 12));
         dl->AddCircle(c, br, Rgba(130, 165, 240, active ? 110 : 50), 0, S(1.2f));
@@ -1315,7 +1466,7 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
         dl->AddPolyline(pts, 3, arrow, 0, S(3));
       }
       if (!confirm_ && !ask_ && ImGui::GetFrameCount() != dialog_tap_frame_ && listen_cvar_.empty() &&
-          OverRow(v0, v1, a, b) && Tapped()) {
+          ImGui::IsMouseHoveringRect(v0, v1) && Tapped()) {
         row_ = i;
         if (s.key_bind) {
           listen_cvar_ = s.cvar;
@@ -1324,64 +1475,154 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
         }
       }
     }
-    const float content = float(page->settings.size()) * pitch;
-    if (content > b.y - a.y) {
+    const size_t total = page->settings.size();
+    if (total > visible) {
       const float track_h = b.y - a.y;
-      const float thumb_h = track_h * track_h / content;
-      const float thumb_y = a.y + track_h * scroll_.pos / content;
+      const float thumb_h = track_h * float(visible) / float(total);
+      const float thumb_y = a.y + track_h * float(scroll_) / float(total);
       dl->AddRectFilled({b.x + S(8), thumb_y}, {b.x + S(14), thumb_y + thumb_h},
                         Rgba(255, 255, 255, 90), S(3));
     }
   }
 
-  void DrawInfo(ImDrawList* dl, ImVec2 a, ImVec2 b) {
-    const Setting* s = Selected();
-    GradientRect(dl, a, b, Rgba(40, 52, 120, 235), Rgba(20, 26, 66, 235), S(20));
-    dl->AddRect(a, b, Rgba(255, 255, 255, 40), S(20), 0, S(1.5f));
-    if (!s) return;
-    const float wrap = b.x - a.x - S(48);
-    float y = a.y + S(24);
-    const std::string& title = Tr(s->en, s->de);
-    OutlinedLabel(dl, TitleFont(), S(34), {a.x + S(24), y}, kWhite, title, S(2));
-    y += TextSize(TitleFont(), S(34), title).y + S(16);
+  // How high the buttons with a setting's choices get between x0 and x1 (as DrawInfo lays them out).
+  static float ChoicesHeight(const Setting& s, float x0, float x1) {
+    float x = x0, h = S(54);
+    for (const auto& option : OptionsOf(s)) {
+      const float w = TextSize(BoldFont(), SmallText(), Tr(option.en, option.de)).x;
+      if (x + w + S(28) > x1) {
+        x = x0;
+        h += S(42);
+      }
+      x += w + S(40);
+    }
+    return h;
+  }
+
+  // A setting's explanation, with what stands in its way before it.
+  std::string HelpText(const Setting& s) const {
     // The overview's text is about the controller; with the keyboard in use it says what the
     // keyboard picture shows instead.
     static const std::string kKeyboardHelpEn =
         "Every menu key on the keyboard, and the keys you play with: each shows the controller "
-        "button it stands for (settings keybind_* in the settings file).";
+        "button it stands for. You change them on the Keyboard page.";
     static const std::string kKeyboardHelpDe =
-        "Alle Men\xC3\xBC-Tasten auf der Tastatur und die Tasten, mit denen du spielst: Auf jeder "
-        "steht die Controller-Taste, f\xC3\xBCr die sie steht (Einstellungen keybind_* in der "
-        "Einstellungsdatei).";
-    const bool keyboard_help = keyboard_view_ && IsOverview(*s);
-    std::string help = keyboard_help ? Tr(kKeyboardHelpEn, kKeyboardHelpDe) : Tr(s->help_en, s->help_de);
-    if (s->launcher_only) {
-      help = Tr("Changed in Core of Light: the game's settings, before it starts. ",
+        "Alle Men\xC3\xBC-Tasten auf der Tastatur und die Tasten, mit denen du spielst: Bei jeder steht, welche "
+        "Controller-Taste sie ist. "
+        "\xC3\x84ndern kannst du sie auf der Seite Tastatur.";
+    const std::string help =
+        keyboard_view_ && IsOverview(s) ? Tr(kKeyboardHelpEn, kKeyboardHelpDe) : Tr(s.help_en, s.help_de);
+    if (s.launcher_only) {
+      return Tr("Changed in Core of Light: the game's settings, before it starts. ",
                 "Wird in Core of Light ge\xC3\xA4ndert: Einstellungen des Spiels, vor dem Start. ") +
              help;
-    } else if (const Setting* needs = Enabled(*s) ? nullptr : FindSetting(s->enabled_by)) {
-      help = (g_german ? "Nur mit \xE2\x80\x9E" + needs->de + "\xE2\x80\x9C an. " : "Only with \"" + needs->en + "\" on. ") + help;
     }
-    if (!help.empty()) {
-      Label(dl, BoldFont(), S(21), {a.x + S(24), y}, kDim, help, wrap);
-      y += TextSize(BoldFont(), S(21), help, wrap).y + S(22);
+    if (const Setting* needs = Enabled(s) ? nullptr : FindSetting(s.enabled_by)) {
+      return (g_german ? "Nur mit \xE2\x80\x9E" + needs->de + "\xE2\x80\x9C an. " : "Only with \"" + needs->en + "\" on. ") + help;
     }
-    // Every choice, the current one in gold.
+    return help;
+  }
+
+  // How high the new look's panel has to be for all of a setting, its explanation in letters of `help_size` (as DrawInfo
+  // lays it out).
+  float InfoHeight(const Setting& s, float width, float help_size) const {
+    const float inner = width - S(16 + 48);
+    float h = S(8 + 24) + (s.buttons ? TextSize(TitleFont(), S(34), Tr(s.en, s.de)).y + S(16) : S(64 + 20));
+    if (const std::string help = HelpText(s); !help.empty()) h += TextSize(BoldFont(), help_size, help, inner).y + S(22);
+    if (!s.action && !IsOverview(s)) h += ChoicesHeight(s, 0, inner);
+    if (ApplyLater(s) && !s.launcher_only) h += S(48);
+    if (s.buttons) h += S(230);  // the controller, with its lines beside it
+    return h + S(12 + 8);
+  }
+
+  void DrawInfo(ImDrawList* dl, ImVec2 a, ImVec2 b) {
+    const Setting* s = Selected();
+    const ImVec2 panel{b.x - a.x, b.y - a.y};
+    if (!NewLook()) {
+      GradientRect(dl, a, b, Rgba(40, 52, 120, 235), Rgba(20, 26, 66, 235), S(20));
+      dl->AddRect(a, b, Rgba(255, 255, 255, 40), S(20), 0, S(1.5f));
+    } else {
+      DrawWindow(dl, a, b);
+      a = {a.x + S(8), a.y + S(8)};
+      b = {b.x - S(8), b.y - S(8)};
+    }
+    if (!s) return;
+    const float wrap = b.x - a.x - S(48);
+    float y = a.y + S(24);
+    const std::string& title = Tr(s->en, s->de);
+    // The row's symbol in a ring before the title; not on the pages whose controller picture needs the room.
+    float title_x = a.x + S(24);
+    if (NewLook() && !s->buttons) {
+      const ImVec2 c{title_x + S(32), y + S(32)};
+      dl->AddCircleFilled(c, S(32), Rgba(30, 66, 134));
+      dl->AddCircle(c, S(32), Rgba(118, 176, 236), 0, S(3));
+      DrawSettingSymbol(dl, LookOf(*s).symbol, c, S(34), kWhite);
+      title_x += S(82);
+    }
+    float title_size = S(34);
+    while (TextSize(TitleFont(), title_size, title).x > b.x - S(20) - title_x && title_size > S(20)) title_size -= S(1);
+    const float title_h = TextSize(TitleFont(), title_size, title).y;
+    if (title_x > a.x + S(24)) {
+      OutlinedLabel(dl, TitleFont(), title_size, {title_x, CapCentredY(y + S(32), title_size)}, kWhite, title, S(2));
+      y += S(64) + S(20);
+    } else {
+      OutlinedLabel(dl, TitleFont(), title_size, {title_x, y}, kWhite, title, S(2));
+      y += title_h + S(16);
+    }
+    if (const std::string help = HelpText(*s); !help.empty()) {
+      float help_size = S(kHelpSize);
+      while (NewLook() && help_size > S(kSmallest) && InfoHeight(*s, panel.x, help_size) > panel.y) {
+        help_size = std::max(S(kSmallest), help_size - S(1));
+      }
+      Label(dl, BoldFont(), help_size, {a.x + S(24), y}, kDim, help, wrap);
+      y += TextSize(BoldFont(), help_size, help, wrap).y + S(22);
+    }
+    // What the resolution's steps do: the same picture at 1x and at the chosen step beside each other, where there is room.
+    const float example_h = (b.x - a.x - S(48)) * 302.0f / 640.0f;
+    if (NewLook() && s->cvar == "resolution_scale" && y + example_h + S(170) < b.y) {
+      if (const ImTextureID sheet = ResolutionStepsTexture()) {
+        const float x0 = a.x + S(24), x1 = b.x - S(24), mid = (x0 + x1) / 2;
+        const int step = std::clamp(std::atoi(CurrentValue(*s).c_str()), 1, 4);
+        const float u0 = float((step - 1) % 2) * 0.5f, v0 = float((step - 1) / 2) * 0.5f, in = 0.001f;
+        dl->AddImage(sheet, {x0, y}, {mid, y + example_h}, {in, in}, {0.25f, 0.5f - in});
+        dl->AddImage(sheet, {mid, y}, {x1, y + example_h}, {u0 + 0.25f, v0 + in}, {u0 + 0.5f - in, v0 + 0.5f - in});
+        dl->AddRect({x0, y}, {x1, y + example_h}, Rgba(118, 176, 236), 0, 0, S(2));
+        dl->AddLine({mid, y}, {mid, y + example_h}, kGold, S(2));
+        const auto tag = [&](const std::string& text, bool right) {
+          const float w = TextSize(BoldFont(), SmallText(), text).x + S(20), x = right ? x1 - w - S(10) : x0 + S(10);
+          dl->AddRectFilled({x, y + example_h - S(40)}, {x + w, y + example_h - S(10)}, Rgba(10, 20, 53, 225), S(7));
+          Label(dl, BoldFont(), SmallText(), {x + S(10), CapCentredY(y + example_h - S(25), SmallText())}, kWhite, text);
+        };
+        tag("1x", false);
+        tag(std::to_string(step) + "x", true);
+        y += example_h + S(20);
+      }
+    }
+    // Every choice, the current one in gold; a click takes it.
+    int wanted = 0;
     if (!s->action && !IsOverview(*s)) {
       const auto& options = OptionsOf(*s);
       const int index = IndexOf(*s);
       float x = a.x + S(24);
       for (size_t i = 0; i < options.size(); ++i) {
         const std::string& text = Tr(options[i].en, options[i].de);
-        const ImVec2 ts = TextSize(BoldFont(), S(18), text);
+        const ImVec2 ts = TextSize(BoldFont(), SmallText(), text);
         if (x + ts.x + S(28) > b.x - S(24)) {
           x = a.x + S(24);
           y += S(42);
         }
         const bool current = int(i) == index;
-        dl->AddRectFilled({x, y}, {x + ts.x + S(28), y + S(34)},
-                          current ? kGold : Rgba(255, 255, 255, 30), S(17));
-        Label(dl, BoldFont(), S(18), {x + S(14), y + S(6)}, current ? kInk : kWhite, text);
+        const ImVec2 c0{x, y}, c1{x + ts.x + S(28), y + S(34)};
+        const bool over = !confirm_ && !ask_ && Enabled(*s) && ImGui::IsMouseHoveringRect(c0, c1);
+        if (NewLook()) {
+          dl->AddRectFilled(c0, c1, current ? Rgba(47, 99, 184) : over ? Rgba(38, 62, 118) : Rgba(16, 30, 68), S(8));
+          if (current) dl->AddRect(c0, c1, kGold, S(8), 0, S(2));
+        } else {
+          dl->AddRectFilled(c0, c1, current ? kGold : Rgba(255, 255, 255, 30), S(17));
+        }
+        Label(dl, BoldFont(), SmallText(), {x + S(14), NewLook() ? CapCentredY(y + S(17), SmallText()) : y + S(6)},
+              !current ? kWhite : NewLook() ? kGold : kInk, text);
+        if (over && !current && ImGui::IsMouseClicked(0)) wanted = index < 0 ? int(i) + 1 : int(i) - index;
         x += ts.x + S(40);
       }
       y += S(54);
@@ -1391,16 +1632,44 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
                                           "Ge\xC3\xA4ndert: gilt ab dem n\xC3\xA4" "chsten Start")
                                      : Tr("Applies at the next start",
                                           "Gilt ab dem n\xC3\xA4" "chsten Start");
-      const ImVec2 ts = TextSize(BoldFont(), S(18), text);
+      const ImVec2 ts = TextSize(BoldFont(), SmallText(), text);
       dl->AddRectFilled({a.x + S(24), y}, {a.x + S(48) + ts.x, y + S(32)},
                         Pending(*s) ? kGold : Rgba(255, 255, 255, 40), S(16));
-      Label(dl, BoldFont(), S(18), {a.x + S(36), y + S(5)}, Pending(*s) ? kInk : kWhite, text);
+      Label(dl, BoldFont(), SmallText(), {a.x + S(36), NewLook() ? CapCentredY(y + S(16), SmallText()) : y + S(5)},
+            Pending(*s) ? kInk : kWhite, text);
       y += S(48);
     }
     if (s->buttons) DrawButtons(dl, *s, {a.x + S(24), y}, {b.x - S(24), b.y - S(20)});
+    if (wanted) Change(*s, wanted);  // last: it may list the pages anew
   }
 
-  // Rings on the controller picture and a line per colour under it. A button setting shows its
+  // The lines beside or under a picture: a dot in the function's colour and its words, all in one size; a long one goes on
+  // in a second line.
+  using Legend = std::vector<std::pair<ImU32, std::string>>;
+  static float LegendTextHeight(const Legend& lines, float width) {
+    float h = 0;
+    for (const auto& line : lines) h += TextSize(BoldFont(), S(kSmallest), line.second, width - S(30)).y;
+    return h;
+  }
+  // Under a picture: with air between the lines, but not much more than half of the `room` for both.
+  static float LegendHeight(const Legend& lines, float width, float room) {
+    const float text = LegendTextHeight(lines, width), n = float(lines.size());
+    return std::max(S(34), std::min(text + n * S(13), std::max(text + n * S(3), room * 0.55f)));
+  }
+  static void DrawLegend(ImDrawList* dl, const Legend& lines, ImVec2 a, ImVec2 b) {
+    if (lines.empty()) return;
+    const float size = S(kSmallest), wrap = b.x - a.x - S(30);
+    const float gap = std::clamp((b.y - a.y - LegendTextHeight(lines, b.x - a.x)) / float(lines.size()), S(3), S(13));
+    float y = a.y;
+    for (const auto& [colour, text] : lines) {
+      // The capitals' middle is 0.548 of the size below the top (CapCentredY).
+      dl->AddCircleFilled({a.x + S(10), y + size * 0.548f}, S(9), colour);
+      Label(dl, BoldFont(), size, {a.x + S(30), y}, kWhite, text, wrap);
+      y += TextSize(BoldFont(), size, text, wrap).y + gap;
+    }
+  }
+
+  // One ring per button on the controller picture and a line per colour under it. A button setting shows its
   // current choice, one colour per entry; an overview row every button setting of its page, one
   // colour per setting.
   // The keyboard instead of the controller (the menu is used with the keyboard): a button setting
@@ -1408,7 +1677,7 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
   // the keys of the keyboard's controller emulation with the button they stand for.
   void DrawKeys(ImDrawList* dl, const Setting& s, ImVec2 a, ImVec2 b) {
     std::vector<input_pictures::KeyMark> marks;
-    std::vector<std::pair<ImU32, std::string>> lines;
+    Legend lines;
     auto add_menu_key = [&](const Setting& setting) {
       const char* bind = KeyboardBindOf(setting.cvar);
       if (!bind) return;
@@ -1428,34 +1697,36 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
         if (other.buttons && !other.cvar.empty()) add_menu_key(other);
       }
       if (CvarOn("mnk_mode")) {
+        // Mouse buttons aren't on the drawn keyboard: a line of their own ("Mouse: Left click X, Right click Y").
+        std::string mouse;
         for (const GameKey& k : kGameKeys) {
           for (const std::string& key : SplitKeys(rex::cvar::GetFlagByName(k.cvar))) {
-            marks.push_back({input_pictures::MainKey(key), kGameKeyColour, Tr(k.en, k.de)});
+            const std::string main = input_pictures::MainKey(key);
+            marks.push_back({main, kGameKeyColour, Tr(k.en, k.de)});
+            // The main key, so a bind with a modifier ("Shift+LMB") counts too (code review 2026-12-15).
+            if (main == "LMB" || main == "RMB" || main == "MMB") {
+              mouse += (mouse.empty() ? "" : ", ") + input_pictures::KeyLegend(main, g_german) + " " + Tr(k.en, k.de);
+            }
           }
         }
         lines.emplace_back(kGameKeyColour, Tr("In the game: the controller button each key presses",
                                               "Im Spiel: welche Controller-Taste jede Taste dr\xC3\xBC" "ckt"));
+        if (!mouse.empty()) lines.emplace_back(kGameKeyColour, Tr("Mouse: ", "Maus: ") + mouse);
       } else {
         lines.emplace_back(kGameKeyColour,
-                           Tr("Playing with the keyboard is off (mnk_mode)",
-                              "Spielen mit der Tastatur ist aus (mnk_mode)"));
+                           Tr("Playing with the keyboard is off (Keyboard and mouse)",
+                              "Spielen mit der Tastatur ist aus (Tastatur und Maus)"));
       }
     } else {
       add_menu_key(s);
     }
     // The keyboard is wide and flat: the lines go right under it.
-    const float line_h = S(34);
-    const float lines_h = line_h * float(std::max<size_t>(1, lines.size()));
-    const float keyboard_h =
-        input_pictures::DrawKeyboard(dl, a, {b.x, b.y - lines_h - S(12)}, marks, g_german);
-    float y = a.y + keyboard_h + S(24);
-    for (const auto& [colour, text] : lines) {
-      dl->AddCircleFilled({a.x + S(10), y + S(16)}, S(9), colour);
-      float size = S(20);
-      while (TextSize(BoldFont(), size, text).x > b.x - a.x - S(30) && size > S(14)) size -= S(1);
-      Label(dl, BoldFont(), size, {a.x + S(30), y + S(4)}, kWhite, text);
-      y += line_h;
-    }
+    const bool beside = b.x - a.x > 2.0f * (b.y - a.y);
+    const float lines_h = LegendHeight(lines, b.x - a.x, b.y - a.y);
+    const float half = (a.x + b.x) / 2;
+    const float keyboard_h = input_pictures::DrawKeyboard(
+        dl, a, beside ? ImVec2{half - S(10), b.y} : ImVec2{b.x, b.y - lines_h - S(12)}, marks, g_german);
+    DrawLegend(dl, lines, beside ? ImVec2{half + S(10), a.y} : ImVec2{a.x, a.y + keyboard_h + S(24)}, b);
   }
 
   void DrawButtons(ImDrawList* dl, const Setting& s, ImVec2 a, ImVec2 b) {
@@ -1487,73 +1758,65 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
         groups.push_back({{std::move(entry)}, std::move(label)});
       }
     }
-    const float line_h = S(34);
-    const float lines_top = b.y - line_h * float(std::max<size_t>(1, groups.size()));
+    // A colour per function, and each button marked once, in the colours of all that use it (Back is part of most).
+    Legend lines;
+    std::vector<input_pictures::PadMark> marks;
+    size_t used = 0;
+    for (const Group& group : groups) {
+      const ImU32 colour = group.entries.empty() ? kNoButtonColour : kColours[used++ % std::size(kColours)];
+      lines.emplace_back(colour, group.label);
+      for (const ButtonEntry& entry : group.entries) {
+        for (const std::string& button : entry.buttons) {
+          auto mark = std::find_if(marks.begin(), marks.end(), [&](const auto& m) { return m.button == button; });
+          if (mark == marks.end()) mark = marks.insert(marks.end(), {button, {}});
+          if (std::find(mark->colours.begin(), mark->colours.end(), colour) == mark->colours.end()) {
+            mark->colours.push_back(colour);
+          }
+        }
+      }
+    }
+    const bool beside = b.x - a.x > 2.0f * (b.y - a.y);
+    const float lines_x = beside ? (a.x + b.x) / 2 + S(10) : a.x;
+    const ImVec2 lines_end = b;
+    const float lines_top = beside ? a.y : b.y - LegendHeight(lines, b.x - a.x, b.y - a.y);
+    const float picture_bottom = beside ? b.y : lines_top - S(12);
+    if (beside) b.x = lines_x - S(20);
     const ImTextureID texture =
         g_picture.art_key.empty() ? ImTextureID{} : GameArtTexture(g_picture.art_key);
     // The game's own picture is an Xbox controller; any other pad, or a game without a picture,
     // gets a drawn one in its layout.
     if (!texture || g_picture.width <= 0 || g_picture.height <= 0 ||
         g_pad_kind != input_pictures::PadKind::kXbox) {
-      std::vector<input_pictures::PadMark> marks;
-      std::unordered_map<std::string, int> rings;
-      for (size_t i = 0; i < groups.size(); ++i) {
-        for (const ButtonEntry& entry : groups[i].entries) {
-          for (const std::string& button : entry.buttons) {
-            marks.push_back({button, kColours[i % std::size(kColours)], rings[button]++});
-          }
-        }
-      }
-      input_pictures::DrawController(dl, a, {b.x, lines_top - S(12)}, g_pad_kind, marks);
+      input_pictures::DrawController(dl, a, {b.x, picture_bottom}, g_pad_kind, marks);
     } else {
       const float scale = std::min((b.x - a.x) / g_picture.width,
-                                   (lines_top - S(12) - a.y) / g_picture.height);
+                                   (picture_bottom - a.y) / g_picture.height);
       if (scale > 0.15f) {
         const ImVec2 p0{(a.x + b.x - g_picture.width * scale) / 2, a.y};
         const ImVec2 p1{p0.x + g_picture.width * scale, p0.y + g_picture.height * scale};
         dl->AddImage(texture, p0, p1);
-        const float pulse = 0.5f + 0.5f * std::sin(float(ImGui::GetTime()) * 4.0f);
-        // A button in several entries gets one ring around the other.
-        std::unordered_map<std::string, int> rings;
-        for (size_t i = 0; i < groups.size(); ++i) {
-          const ImU32 colour = kColours[i % std::size(kColours)];
-          for (const ButtonEntry& entry : groups[i].entries) {
-            for (const std::string& button : entry.buttons) {
-              const int outer = rings[button]++;
-              for (const ControllerSpot& spot : g_picture.spots) {
-                if (spot.button != button) continue;
-                const ImVec2 c{p0.x + spot.x * scale, p0.y + spot.y * scale};
-                const float r = spot.radius * scale + S(5) + S(7) * float(outer);
-                if (!outer) {
-                  dl->AddCircleFilled(c, r,
-                                      (colour & 0x00FFFFFF) | (ImU32(50 + 50 * pulse) << 24));
-                }
-                dl->AddCircle(c, r, colour, 0, S(3.5f));
-              }
-            }
+        std::vector<input_pictures::ButtonSpot> all;
+        all.reserve(g_picture.spots.size());
+        for (const ControllerSpot& spot : g_picture.spots) {
+          all.push_back({{p0.x + spot.x * scale, p0.y + spot.y * scale}, spot.radius * scale});
+        }
+        for (const input_pictures::PadMark& mark : marks) {
+          for (size_t i = 0; i < all.size(); ++i) {
+            if (g_picture.spots[i].button == mark.button) input_pictures::DrawMark(dl, all[i], all, mark.colours);
           }
         }
       }
     }
-    float y = lines_top;
     if (groups.empty()) {
-      Label(dl, BoldFont(), S(20), {a.x, y + S(4)}, kDim,
+      Label(dl, BoldFont(), S(20), {lines_x, lines_top + S(4)}, kDim,
             Tr("Off: no controller button", "Aus: keine Controller-Taste"));
     }
-    for (size_t i = 0; i < groups.size(); ++i, y += line_h) {
-      dl->AddCircleFilled({a.x + S(10), y + S(16)}, S(9), kColours[i % std::size(kColours)]);
-      // Long lines get a smaller font so they fit.
-      float size = S(20);
-      while (TextSize(BoldFont(), size, groups[i].label).x > b.x - a.x - S(30) && size > S(14)) {
-        size -= S(1);
-      }
-      Label(dl, BoldFont(), size, {a.x + S(30), y + S(4)}, kWhite, groups[i].label);
-    }
+    DrawLegend(dl, lines, {lines_x, lines_top}, lines_end);
   }
 
-  void DrawFooter(ImDrawList* dl, ImVec2 p0, ImVec2 p1) {
-    float x = p0.x + S(38);
-    const float y = p1.y - S(54);
+  void DrawFooter(ImDrawList* dl, const MenuPage& page) {
+    float x = page.hints.x;
+    const float y = page.hints.y;
     if (confirm_ || ask_) {
       x += Hint(dl, {x, y}, "A", kAcceptGreen, Tr("Choose", "Ausw\xC3\xA4hlen"), true, "Enter");
       Hint(dl, {x, y}, "B", kBackRed, Tr("Back", "Zur\xC3\xBC" "ck"), true, "Esc");
@@ -1561,11 +1824,13 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
     }
     const Setting* s = Selected();
     if (s && s->action) {
-      x += Hint(dl, {x, y}, "A", kAcceptGreen, Tr("Open", "\xC3\x96" "ffnen"), true, "Enter");
+      x += Hint(dl, {x, y}, "A", kAcceptGreen,
+                Opens(*s) ? Tr("Open", "\xC3\x96" "ffnen") : Tr("Choose", "Ausw\xC3\xA4hlen"), true, "Enter");
     } else if (!s || !IsOverview(*s)) {
       x += Hint(dl, {x, y}, "< / >", kHintGrey, Tr("Change", "\xC3\x84ndern"), false);
     }
-    x += Hint(dl, {x, y}, "LB / RB", kHintGrey, Tr("Page", "Seite"), false, "Q / E");
+    // The new look has them beside the tabs.
+    if (page.classic) x += Hint(dl, {x, y}, "LB / RB", kHintGrey, Tr("Page", "Seite"), false, "Q / E");
     x += Hint(dl, {x, y}, "Y", kYellow, Tr("Save", "Speichern"), true, "Y");
     x += Hint(dl, {x, y}, "B", kBackRed, Tr("Close", "Schlie\xC3\x9F" "en"), true, "Esc");
     bool pending = false;
@@ -1574,32 +1839,40 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
     }
     // What happened to the changes, else what still applies later.
     const char* status = nullptr;
+    const char* status_brief = nullptr;
     ImU32 status_col = kGold;
     if (Clock::now() - saved_at_ < std::chrono::milliseconds(2500)) {
-      status = Tr("Saved", "Gespeichert");
+      status = status_brief = Tr("Saved", "Gespeichert");
       status_col = Rgba(120, 220, 130);
     } else if (HasUnsaved()) {
       status = Tr("Not saved yet: Y saves", "Noch nicht gespeichert: Y speichert");
+      status_brief = Tr("Not saved yet", "Noch nicht gespeichert");
     }
+    // `brief` where the buttons leave no room for `text`: fewer words instead of tiny ones.
+    const auto foot = [&](const char* text, const char* brief, ImU32 colour, bool must) {
+      float size = S(kSmallest);
+      if (!page.classic && TextSize(BoldFont(), size, text).x > page.hints_right - x) text = brief;
+      while (page.classic && size > S(14) && TextSize(BoldFont(), size, text).x > page.hints_right - x) size -= S(1);
+      const float w = TextSize(BoldFont(), size, text).x;
+      if (must || w <= page.hints_right - x) {
+        Label(dl, BoldFont(), size, {std::max(x, page.hints_right - w), y + S(4)}, colour, text);
+      }
+    };
     if (status) {
-      const ImVec2 ts = TextSize(BoldFont(), S(19), status);
-      Label(dl, BoldFont(), S(19), {std::max(x, p1.x - S(38) - ts.x), y + S(4)}, status_col,
-            status);
+      foot(status, status_brief, status_col, true);
     } else if (g_state.trimmed && !pending) {
       const char* note = Tr("Graphics and start-up settings are in Core of Light, before the game starts",
                             "Grafik- und Starteinstellungen findest du in Core of Light, vor dem Start");
-      const ImVec2 ts = TextSize(BoldFont(), S(19), note);
-      Label(dl, BoldFont(), S(19), {std::max(x, p1.x - S(38) - ts.x), y + S(4)}, kHintGrey,
-            note);
+      foot(note, Tr("Graphics settings: in Core of Light", "Grafik: in Core of Light"), kHintGrey, false);
     } else if (pending) {
-      const char* note = Tr("Changes marked with a dot apply at the next start",
-                            "Mit Punkt markierte \xC3\x84nderungen gelten ab dem n\xC3\xA4"
+      const char* note = Tr("Gold dot beside the name: applies at the next start",
+                            "Goldener Punkt am Namen: gilt ab dem n\xC3\xA4"
                             "chsten Start");
-      const ImVec2 ts = TextSize(BoldFont(), S(19), note);
-      Label(dl, BoldFont(), S(19), {std::max(x, p1.x - S(38) - ts.x), y + S(4)}, kGold, note);
+      foot(note, Tr("Gold dot: from the next start", "Goldpunkt: ab dem n\xC3\xA4" "chsten Start"), kGold, false);
     }
   }
 
+  std::vector<bool> listed_ = ListedNow();  // as ListPages left it when the menu opened
   std::function<void()> on_done_;
   rex::ui::WindowedAppContext* app_context_;
   bool done_ = false;
@@ -1619,8 +1892,11 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
   Clock::time_point created_ = Clock::now();
   Clock::time_point saved_at_{};
   size_t page_ = 0;
+  size_t page_first_ = 0;  // the first page tab shown while the row scrolls (DrawTabRow)
   size_t row_ = 0;
-  ListScroll scroll_;  // the rows' (a finger drags them, ScrollRows)
+  size_t scroll_ = 0;
+  size_t followed_row_ = SIZE_MAX;
+  float wheel_ = 0.0f;
   Clock::time_point open_time_ = Clock::now();
   std::unordered_map<uint64_t, PadReader> pads_;  // by device
   bool keyboard_view_ = false;  // the controls page shows the keyboard (last used) instead of a pad
@@ -1638,6 +1914,7 @@ void ListPages() {
     std::erase_if(page.settings, [](const Setting& s) {
       return !s.shown_by.empty() && !CvarOn(s.shown_by.c_str());
     });
+    setting_look::Arrange(page.settings, [](const Setting& s) { return setting_look::LookOf(s.cvar, s.en).heading; });
   }
   std::erase_if(g_state.pages, [](const SettingsPage& p) { return p.settings.empty(); });
 }
@@ -1669,6 +1946,7 @@ void RegisterSettingsMenu(rex::ui::ImGuiDrawer* drawer, rex::ui::WindowedAppCont
   g_app_context = app_context;
   RegisterProblemNote(drawer, app_context);
   g_state.pages = std::move(pages);
+  FitPagesToSystem(g_state.pages);
   g_state.config_path = std::move(config_path);
   // The volume and the frame rate display as saved (the launcher writes them too).
   ApplyGameVolume(REXCVAR_GET(game_volume));
@@ -1686,6 +1964,18 @@ void RegisterSettingsMenu(rex::ui::ImGuiDrawer* drawer, rex::ui::WindowedAppCont
   if (SettingsPage keys = KeyboardPage(); !keys.settings.empty()) {
     auto controls = std::find_if(g_state.pages.begin(), g_state.pages.end(),
                                  [](const SettingsPage& p) { return p.en == "Controls"; });
+    if (controls != g_state.pages.end()) {
+      // The keyboard on or off and whose it is come first on its own page. The games have them on their controls page,
+      // which holds only the menus' buttons then and is called that (the owner, 2026-12-17).
+      auto own = std::stable_partition(controls->settings.begin(), controls->settings.end(), [](const Setting& s) {
+        return s.cvar != "mnk_mode" && s.cvar != "keyboard_player";
+      });
+      keys.settings.insert(keys.settings.begin(), std::make_move_iterator(own),
+                           std::make_move_iterator(controls->settings.end()));
+      controls->settings.erase(own, controls->settings.end());
+      controls->en = "Menu buttons";
+      controls->de = "Men\xC3\xBC-Tasten";
+    }
     g_state.pages.insert(controls == g_state.pages.end() ? g_state.pages.end() : controls + 1, std::move(keys));
   }
 #endif
@@ -1733,7 +2023,7 @@ void RegisterSettingsMenu(rex::ui::ImGuiDrawer* drawer, rex::ui::WindowedAppCont
   });
   // With the menu open, F4 is read by the menu itself (like B, so unsaved changes are asked about).
   rex::ui::RegisterBind("bind_settings_menu", "F4", "Open or close the settings menu", [] {
-    if (g_menu) return;
+    if (g_menu || !menu_input::KeyboardSteersMenu()) return;  // another player's portal menu is open
     g_opened_by_keyboard = true;
     g_opened_by_device.reset();
     OpenSettingsMenu();
@@ -1747,9 +2037,6 @@ void ShutdownSettingsMenu() {
   ShutdownProblemNote();
 }
 
-namespace {
-
-// The game's own window closed as by its X (or Alt+F4): the app shuts down as usual.
 void CloseGameWindow() {
 #if defined(_WIN32)
   EnumWindows(
@@ -1786,17 +2073,22 @@ void CloseGameWindow() {
 }
 
 bool CanRestartGame() {
-#if defined(_WIN32) || defined(__ANDROID__)
+#if defined(_WIN32) || defined(__linux__)
   return !REXCVAR_GET(started_by_launcher);
 #else
   return false;
 #endif
 }
 
+namespace {
+
 // The same exe with the same command line (without an earlier restart's wait), told to wait for
-// this process; then this one closes. Android: the activity starts a helper process that opens the
-// game again once this process is gone (SSAActivity.restartGame).
-void RestartGame() {
+// this process; then this one closes. `plain`: once with the plain picture (settings_schema.h), else without it.
+// Android: the activity starts a helper process that opens the game again once this one is gone
+// (SSAActivity.restartGame).
+constexpr const char kPlainFlag[] = "--plain_picture=true";
+
+void RestartGame(bool plain = false) {
 #if defined(__ANDROID__)
   JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
   jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
@@ -1823,6 +2115,9 @@ void RestartGame() {
     const size_t end = line.find(L' ', at + 1);
     line.erase(at, end == std::wstring::npos ? std::wstring::npos : end - at);
   }
+  const std::wstring plain_flag = L" " + std::wstring(kPlainFlag, kPlainFlag + sizeof(kPlainFlag) - 1);
+  for (size_t at; (at = line.find(plain_flag)) != std::wstring::npos;) line.erase(at, plain_flag.size());
+  if (plain) line += plain_flag;
   line += L" --restart_wait_pid=" + std::to_wstring(GetCurrentProcessId());
   STARTUPINFOW startup = {sizeof(startup)};
   PROCESS_INFORMATION info = {};
@@ -1849,7 +2144,7 @@ void RestartGame() {
       const size_t nul = raw.find('\0', pos);
       std::string arg = raw.substr(pos, nul == std::string::npos ? std::string::npos : nul - pos);
       pos = nul == std::string::npos ? raw.size() : nul + 1;
-      if (arg.starts_with("--restart_wait_pid=")) continue;
+      if (arg.starts_with("--restart_wait_pid=") || arg == kPlainFlag) continue;
       if (arg == "--restart_wait_pid") {
         const size_t next_nul = raw.find('\0', pos);
         pos = next_nul == std::string::npos ? raw.size() : next_nul + 1;
@@ -1859,6 +2154,7 @@ void RestartGame() {
     }
   }
   if (args.empty()) args.push_back(exe.string());
+  if (plain) args.push_back(kPlainFlag);
   args.push_back("--restart_wait_pid=" + std::to_string(getpid()));
   std::vector<char*> argv;
   argv.reserve(args.size() + 1);
@@ -1881,6 +2177,27 @@ void RestartGame() {
 }  // namespace
 
 
+void AddFrameRateDisplay(SettingsPage& page) {
+  Setting fps;
+  fps.cvar = "show_fps";
+  fps.en = "Show FPS";
+  fps.de = "FPS anzeigen";
+  fps.help_en = "Shows the game's frame rate in the top left corner. F3 switches it in the game too.";
+  fps.help_de = "Zeigt oben links die Bildrate des Spiels. F3 schaltet sie im Spiel auch um.";
+  page.settings.push_back(std::move(fps));
+  // Min / avg / max under it (the SDK's debug_overlay_compact_stats, rexglue-sdk feat/overlay-fps-stats; a speedrunner's
+  // wish, Core of Light #175). With an SDK without that cvar the row isn't shown.
+  if (rex::cvar::GetFlagInfo("debug_overlay_compact_stats")) {
+    Setting fps_stats;
+    fps_stats.cvar = "debug_overlay_compact_stats";
+    fps_stats.en = "Show FPS details";
+    fps_stats.de = "FPS-Details anzeigen";
+    fps_stats.help_en = "Under the frame rate: the lowest, average and highest of the last five seconds.";
+    fps_stats.help_de = "Unter der Bildrate: die niedrigste, mittlere und h\xC3\xB6" "chste der letzten f\xC3\xBC" "nf Sekunden.";
+    page.settings.push_back(std::move(fps_stats));
+  }
+}
+
 void AddQuitSettings(SettingsPage& page) {
   // The game's volume and the frame rate display, on every game's "Spiel" page (they come before
   // the rows below, which every game adds last).
@@ -1888,7 +2205,7 @@ void AddQuitSettings(SettingsPage& page) {
   volume.cvar = "game_volume";
   volume.en = "Volume";
   volume.de = "Lautst\xC3\xA4rke";
-  volume.help_en = "How loud the game is, heard while you change it.\n"
+  volume.help_en = "How loud the game is. You hear the change right away.\n"
                    "\n"
                    "Windows' own volume stays as it is.";
   volume.help_de = "Wie laut das Spiel ist, schon beim Verstellen zu h\xC3\xB6ren.\n"
@@ -1915,31 +2232,14 @@ void AddQuitSettings(SettingsPage& page) {
   output.cvar = "audio_channels";
   output.en = "Sound output";
   output.de = "Tonausgabe";
-  output.help_en = "Stereo (the default) mixes the sound down to two channels, so no voices are lost "
-                   "with headphones or two speakers, whatever Windows has the output set up as.\n"
-                   "\n"
-                   "Automatic plays surround sound when Windows has the output set up for it: pick it "
-                   "for real surround speakers. Takes effect after a restart.";
-  output.help_de = "Stereo (Standard) mischt den Ton auf zwei Kan\xC3\xA4le herunter, so fehlen mit "
-                   "Kopfh\xC3\xB6rern oder zwei Lautsprechern keine Stimmen, egal wie Windows den "
-                   "Ausgang eingerichtet hat.\n"
-                   "\n"
-                   "Automatisch spielt Raumklang, wenn Windows den Ausgang daf\xC3\xBCr eingerichtet hat: "
-                   "das Richtige f\xC3\xBCr echte Raumklang-Boxen. Wirkt nach einem Neustart.";
+  output.help_en = "Stereo (recommended): you hear every voice with headphones or two speakers, whatever Windows is "
+                   "set to.\n"
+                   "Automatic: surround sound, for real surround speakers that are set up in Windows.";
+  output.help_de = "Stereo (empfohlen): Mit Kopfh\xC3\xB6rern oder zwei Lautsprechern h\xC3\xB6rst du jede Stimme, "
+                   "egal was in Windows eingestellt ist.\n"
+                   "Automatisch: Raumklang, f\xC3\xBCr echte Raumklang-Boxen, die in Windows eingerichtet sind.";
   output.options = {{"auto", "Automatic", "Automatisch"}, {"stereo", "Stereo", "Stereo"}};
   page.settings.push_back(std::move(output));
-  Setting fps;
-  fps.cvar = "show_fps";
-  fps.en = "Frame rate display";
-  fps.de = "FPS-Anzeige";
-#if defined(__ANDROID__)
-  fps.help_en = "Shows the game's frame rate in the top left corner.";
-  fps.help_de = "Zeigt oben links die Bildrate des Spiels.";
-#else
-  fps.help_en = "Shows the game's frame rate in the top left corner. F3 switches it in the game too.";
-  fps.help_de = "Zeigt oben links die Bildrate des Spiels. F3 schaltet sie im Spiel auch um.";
-#endif
-  page.settings.push_back(std::move(fps));
   if (CanHideHud()) {
     Setting hud;
     hud.en = "Hide / show the HUD";
@@ -1970,18 +2270,20 @@ void AddQuitSettings(SettingsPage& page) {
   report.help_en =
       "Keeps the picture of this moment and what kind of problem it is (and a few words typed on the "
       "keyboard if you like).\n" +
-      quick_key + " in the game does it at once, without this menu: the picture, the place and the settings.\n"
+      quick_key + " in the game keeps the picture of that very moment, without this menu. Your next report takes the last three "
+      "along.\n"
       "\n"
-      "It also puts a report file on your desktop (this game's settings and logs) to attach to an issue.";
+      "It puts a report file (this game's settings and logs) and the pictures on your desktop. Nothing is sent by itself: attach "
+      "them to your Discord post or GitHub issue.";
   report.help_de =
       "Speichert das Bild von genau jetzt und welche Art Problem es ist (auf Wunsch mit ein paar "
       "Worten von der Tastatur).\n" +
-      quick_key + " im Spiel macht das sofort, ohne dieses Men\xC3\xBC: Bild, Ort und Einstellungen.\n"
+      quick_key + " im Spiel merkt sich das Bild von genau dem Moment, ohne dieses Men\xC3\xBC. Dein n\xC3\xA4" "chster Bericht nimmt "
+      "die letzten drei mit.\n"
       "\n"
-      "Dazu legt es eine Bericht-Datei auf deinen Desktop (Einstellungen und Logs dieses Spiels), die du an "
-      "ein Issue h\xC3\xA4ngst.";
+      "Bericht (Einstellungen und Logs dieses Spiels) und Bilder landen auf deinem Desktop. Von allein wird nichts verschickt: "
+      "H\xC3\xA4ng sie auf Discord oder an dein GitHub-Issue an.";
   report.action = [] { OpenProblemNote(); };
-  page.settings.push_back(std::move(report));
 #endif
   Setting quit;
   quit.en = "Quit the game";
@@ -1990,7 +2292,7 @@ void AddQuitSettings(SettingsPage& page) {
   quit.help_en = "Closes the app. What the game saved stays saved.";
   quit.help_de = "Schlie\xC3\x9F" "t die App. Was das Spiel gespeichert hat, bleibt gespeichert.";
 #else
-  quit.help_en = "Closes the game, as its window's X does. What the game saved stays saved.";
+  quit.help_en = "Closes the game, like the X of its window. What the game saved stays saved.";
   quit.help_de =
       "Schlie\xC3\x9F" "t das Spiel wie das X des Fensters. Was das Spiel gespeichert hat, bleibt "
       "gespeichert.";
@@ -1998,8 +2300,10 @@ void AddQuitSettings(SettingsPage& page) {
   quit.confirm_en = "Quit the game?";
   quit.confirm_de = "Spiel beenden?";
   quit.action = [] { CloseGameWindow(); };
-  page.settings.push_back(std::move(quit));
-  if (REXCVAR_GET(started_by_launcher)) return;
+  // At the top of the page, above the game's own rows (the owner, 2026-12-17): F4 is opened mostly to leave, and these were
+  // the last rows of it. Quit and Restart ask first, so an A too many closes nothing.
+  std::vector<Setting> top;
+  top.push_back(std::move(quit));
   Setting restart;
   restart.en = "Restart the game";
   restart.de = "Spiel neu starten";
@@ -2011,7 +2315,42 @@ void AddQuitSettings(SettingsPage& page) {
   restart.confirm_en = "Restart the game?";
   restart.confirm_de = "Spiel neu starten?";
   restart.action = [] { RestartGame(); };
-  page.settings.push_back(std::move(restart));
+  if (!REXCVAR_GET(started_by_launcher)) top.push_back(std::move(restart));
+#if !defined(__ANDROID__)
+  top.push_back(std::move(report));
+#endif
+  // The start that tells where a wrong picture comes from (the owner, 2026-12-25: a photo shows that something is wrong, not
+  // why). In that start the row leads back.
+  Setting plain;
+  if (PlainPicture()) {
+    plain.en = "Back to your own picture";
+    plain.de = "Zur\xC3\xBC" "ck zu deinem Bild";
+    plain.help_en = "This start has the plain picture. Restarts the game with your own picture settings.\n"
+                    "\n"
+                    "Is the picture still wrong here? Then report it from here.";
+    plain.help_de = "Dieser Start hat das schlichte Bild. Startet das Spiel mit deinen eigenen Bild-Einstellungen neu.\n"
+                    "\n"
+                    "Ist das Bild auch hier falsch? Dann melde es von hier aus.";
+  } else {
+    plain.en = "Try the plain picture";
+    plain.de = "Schlichtes Bild testen";
+    plain.help_en = "For a picture that looks wrong. Restarts the game once without everything that makes it look better than "
+                    "on the Xbox 360. Go back to the place and look: is it right now?\n"
+                    "\n"
+                    "Write that into your report, it tells me where to look. Your settings stay as they are, and the next "
+                    "start is as always.";
+    plain.help_de = "F\xC3\xBCr ein Bild, das falsch aussieht. Startet das Spiel einmal ohne alles, was es sch\xC3\xB6ner macht "
+                    "als auf der Xbox 360. Geh zur selben Stelle und schau: Stimmt das Bild jetzt?\n"
+                    "\n"
+                    "Schreib das in deinen Bericht, dann wei\xC3\x9F ich, wo ich suchen muss. Deine Einstellungen bleiben, wie "
+                    "sie sind, und der n\xC3\xA4" "chste Start ist wie immer.";
+  }
+  plain.confirm_en = "Restart the game?";
+  plain.confirm_de = "Spiel neu starten?";
+  plain.action = [] { RestartGame(!PlainPicture()); };
+  // From the launcher it would come up behind the launcher's window.
+  if (!REXCVAR_GET(started_by_launcher)) top.push_back(std::move(plain));
+  page.settings.insert(page.settings.begin(), std::make_move_iterator(top.begin()), std::make_move_iterator(top.end()));
 }
 
 void WaitForRestartedInstance() {

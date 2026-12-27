@@ -1,6 +1,7 @@
 #include <array>
 #include <cstring>
 
+#include "portal/figure_catalog.h"
 #include "portal/figure_crypto.h"
 #include "portal/figure_file.h"
 #include "portal/figure_stats.h"
@@ -168,6 +169,245 @@ int main() {
     CHECK(stats->level == 10);
   }
 
+  // The upgrade bits as the game puts them together: Flags1's first ten, then Flags2's first four
+  // (the Wow Pow or Sky-Chi, the other path's three). The element collection after them in both,
+  // and the accolade rank in Flags2, are not upgrades.
+  {
+    FigureData d = CreateBlankFigure(30, 0, {0x21, 0x22, 0x23, 0x24});
+    Area a = MakeArea(1000, 0, 0, 1);
+    Put16(&a[0x10], 0x0C08);  // one basic upgrade, two elements collected
+    WriteArea(d, 0x08, a);
+    auto stats = ParseFigureStats(d);
+    REQUIRE_OR_RETURN(stats.has_value());
+    CHECK(stats->upgrades == 0x0008);
+    CHECK(UpgradeCount(*stats) == 1);
+
+    Put16(&a[0x10], 0x0FFD);  // the first path, everything on it, two elements collected
+    WriteArea(d, 0x08, a);
+    FigureBlock extra{};
+    extra[0x02] = 1;
+    Put16(&extra[0x06], 0x024F);  // Wow Pow, the second path's three; an element, an accolade rank
+    WriteBlock(d, 0x11, extra);
+    stats = ParseFigureStats(d);
+    REQUIRE_OR_RETURN(stats.has_value());
+    CHECK(stats->upgrades == 0x3FFD);
+    CHECK(UpgradePath(*stats) == 1);
+    CHECK(UpgradeCount(*stats) == 12);
+  }
+
+  // A vehicle's Flags2 bits are mods unlocked: they add no upgrade bits, and its upgrades stay the
+  // u16 at +0x10 as before (Barrel Blaster).
+  {
+    FigureData d = CreateBlankFigure(3240, 0x4000, {0x51, 0x52, 0x53, 0x54});
+    Area a = MakeArea(1000, 0, 0, 1);
+    a[0x16] = 0x01;
+    Put16(&a[0x10], 0x0805);
+    WriteArea(d, 0x08, a);
+    FigureBlock extra{};
+    extra[0x02] = 1;
+    Put16(&extra[0x06], 0x0003);
+    WriteBlock(d, 0x11, extra);
+    const auto stats = ParseFigureStats(d);
+    REQUIRE_OR_RETURN(stats.has_value());
+    CHECK(stats->upgrades == 0x0805);
+    CHECK(stats->hat == 0);
+  }
+
+  // A chase vehicle is filed under "Chase Variants", and is a vehicle all the same: no hat, no
+  // upgrade bits from Flags2 (Patina Shield Striker).
+  {
+    FigureData d = CreateBlankFigure(3235, 0x401E, {0x71, 0x72, 0x73, 0x74});
+    Area a = MakeArea(1000, 0, 0, 1);
+    a[0x16] = 0x01;
+    Put16(&a[0x10], 0x0805);
+    WriteArea(d, 0x08, a);
+    FigureBlock extra{};
+    extra[0x02] = 1;
+    Put16(&extra[0x06], 0x0003);
+    extra[0x0C] = 22;
+    WriteBlock(d, 0x11, extra);
+    const auto stats = ParseFigureStats(d);
+    REQUIRE_OR_RETURN(stats.has_value());
+    CHECK(stats->upgrades == 0x0805);
+    CHECK(stats->hat == 0);
+  }
+
+  // A creation crystal (Air, Angel design): its second area pair holds the creation, the copy
+  // after the main area in use. Its class is read there, its XP is the first part alone, and its
+  // upgrade bits are Flags1's fourteen.
+  {
+    FigureData d = CreateBlankFigure(682, 0x5202, {0x31, 0x32, 0x33, 0x34});
+    Area older = MakeArea(500, 0, 0, 1);
+    Area a = MakeArea(24800, 0, 0, 2);  // the newer copy, in the second area
+    a[0x16] = 0x01;
+    Put16(&a[0x10], 0xFFFF);  // all fourteen upgrade bits, then two of the element collection
+    WriteArea(d, 0x08, older);
+    WriteArea(d, 0x24, a);
+    auto stats = ParseFigureStats(d);
+    REQUIRE_OR_RETURN(stats.has_value());
+    CHECK(!stats->battle_class.has_value());  // blank: no creation yet
+    CHECK(stats->xp == 24800);
+    CHECK(stats->upgrades == 0x3FFF);
+
+    // Only the copy after the older main area holds anything: the one in use is raw zeros, which
+    // decrypt to noise, so there is no creation to read, even when that noise starts with '0' (a
+    // figure whose key makes it so, found by trying serials).
+    {
+      FigureData lone{};
+      for (uint16_t serial = 0;; ++serial) {
+        lone = CreateBlankFigure(682, 0x5202, {0x61, 0x62, uint8_t(serial >> 8), uint8_t(serial)});
+        const auto noise = DecryptFigureBlock(lone, 0x2D);
+        REQUIRE_OR_RETURN(noise.has_value());
+        if ((*noise)[0x00] == '0') break;
+        REQUIRE_OR_RETURN(serial != 0xFFFF);
+      }
+      WriteArea(lone, 0x08, older);
+      WriteArea(lone, 0x24, a);
+      FigureBlock head{};
+      head[0x00] = '0';
+      Put32(&head[0x08], 0x458D186A);
+      WriteBlock(lone, 0x11, head);
+      stats = ParseFigureStats(lone);
+      REQUIRE_OR_RETURN(stats.has_value());
+      CHECK(!stats->battle_class.has_value());
+    }
+
+    // A creation in each copy; its third byte is no sequence, so only the main area decides.
+    for (const uint8_t start : {uint8_t(0x11), uint8_t(0x2D)}) {
+      FigureBlock head{};
+      head[0x00] = '0';
+      head[0x02] = start == 0x11 ? 5 : 4;
+      Put16(&head[0x03], 0x1234);
+      Put32(&head[0x08], 0x458D186A);
+      WriteBlock(d, start, head);
+      FigureBlock with_class{};
+      with_class[0x07] = start == 0x11 ? 5 : 4;  // Brawler in the older copy, Ninja in the newer
+      WriteBlock(d, uint8_t(start + 5), with_class);
+    }
+    stats = ParseFigureStats(d);
+    REQUIRE_OR_RETURN(stats.has_value());
+    REQUIRE_OR_RETURN(stats->battle_class.has_value());
+    CHECK(*stats->battle_class == 4);
+    CHECK(stats->xp == 24800);
+    CHECK(stats->level == 9);
+  }
+
+  // An Imaginator goes on above level 20, to 80, with all its XP in the first part; the others stay at 20.
+  {
+    const auto at = [](uint16_t id, uint16_t variant, uint32_t xp, uint16_t hat = 0) {
+      FigureData d = CreateBlankFigure(id, variant, {0x61, 0x62, 0x63, 0x64});
+      Area a = MakeArea(xp, 0, 0, 1);
+      Put16(&a[0x14], hat);
+      WriteArea(d, 0x08, a);
+      FigureBlock creation{};  // a second pair in use, as on a crystal with an Imaginator
+      creation[0x00] = '0';
+      WriteBlock(d, 0x11, creation);
+      return ParseFigureStats(d).value_or(FigureStats{});
+    };
+    struct Step {
+      uint32_t xp;
+      int level;
+      uint32_t from, to;
+    };
+    for (const Step& s : {Step{113699, 15, 96500, 113700}, Step{197500, 20, 197500, 220000}, Step{219999, 20, 197500, 220000},
+                          Step{220000, 21, 220000, 240000}, Step{240000, 22, 240000, 260000}, Step{1100000, 65, 1100000, 1120000},
+                          Step{1399999, 79, 1380000, 1400000}, Step{1400000, 80, 1400000, 0}, Step{0xFFFFFF, 80, 1400000, 0}}) {
+      const FigureStats stats = at(684, 0x5206, s.xp);
+      CHECK(stats.xp == s.xp);
+      CHECK(stats.level == s.level);
+      CHECK(stats.level_xp == s.from);
+      CHECK(stats.next_xp == s.to);
+    }
+    const FigureStats sensei = at(601, 20480, 400000);
+    CHECK(sensei.level == 20);
+    CHECK(sensei.next_xp == 0);
+    CHECK(at(684, 0x5206, 0, 269).hat == 269);  // two bytes, and only there
+    CHECK(at(684, 0x5206, 0).hat == 0);
+  }
+
+  // A creation's class in both of the game's forms, with everything round it set: the values are packed bit by bit, so the
+  // class shares its byte with the aura and lies right after the secret technique.
+  {
+    // The creation as the game packs it, written after the first main area (the sector trailers left out).
+    const auto written = [](uint8_t form, uint32_t signature, uint32_t battle_class, uint32_t technique, uint32_t aura) {
+      std::array<uint8_t, 0x60> made{};
+      const auto put = [&made](size_t bit, size_t bits, uint32_t value) {
+        for (size_t i = 0; i < bits; ++i) {
+          if (value >> i & 1) made[(bit + i) / 8] |= uint8_t(1u << ((bit + i) % 8));
+        }
+      };
+      const size_t less = form == '0' ? 0 : 64;
+      made[0] = form;
+      put(64 - less, 32, signature);
+      put(558 - less, 10, technique);  // TertiaryPower, 21000 on; all ones: none
+      put(568 - less, 7, battle_class);
+      put(575 - less, 6, aura);
+      FigureData d = CreateBlankFigure(684, 0x5206, {0x51, 0x52, 0x53, 0x54});
+      WriteArea(d, 0x08, MakeArea(1000, 0, 0, 1));
+      size_t from = 0;
+      for (const uint8_t block : {0x11, 0x12, 0x14, 0x15, 0x16, 0x18}) {
+        FigureBlock b{};
+        std::memcpy(b.data(), &made[from], b.size());
+        WriteBlock(d, block, b);
+        from += b.size();
+      }
+      const auto stats = ParseFigureStats(d);
+      return stats ? stats->battle_class : std::optional<uint8_t>(0xFF);
+    };
+    for (const uint32_t technique : {0u, 45u, 63u, 512u, 0x3FFu}) {  // a class's own, one outside them, none
+      for (const uint32_t aura : {0u, 1u, 0x3Fu}) {
+        for (uint32_t c = 1; c <= 10; ++c) {
+          CHECK(written('0', 0x458D186A, c, technique, aura) == uint8_t(c));
+          CHECK(written(0xEA, 0x4A5B9DEA, c, technique, aura) == uint8_t(c));
+        }
+        CHECK(written('0', 0x458D186A, 0x7F, technique, aura) == std::nullopt);  // none chosen
+        CHECK(written(0xEA, 0x4A5B9DEA, 0x7F, technique, aura) == std::nullopt);
+      }
+    }
+    // What the game doesn't take: another layout's signature, another first byte.
+    CHECK(written('0', 0x4A5B9DEA, 3, 22, 0) == std::nullopt);
+    CHECK(written('0', 0, 3, 22, 0) == std::nullopt);
+    CHECK(written(0xEA, 0x4A5B9CEA, 3, 22, 0) == std::nullopt);
+    CHECK(written(0x00, 0x458D186A, 3, 22, 0) == std::nullopt);
+    CHECK(written('1', 0x458D186A, 3, 22, 0) == std::nullopt);
+  }
+
+  // A crystal's name is UTF-8, in the two halves of the main area: accents stay, broken bytes go.
+  {
+    FigureData d = CreateBlankFigure(682, 0x5202, {0x41, 0x42, 0x43, 0x44});
+    Area a = MakeArea(0, 0, 0, 1);
+    const char name[] = "CHEVALIER T\xC3\x89" "N\xC3\x89" "BREUX";  // 22 bytes, past the first half
+    std::memcpy(&a[0x20], name, 16);
+    std::memcpy(&a[0x40], name + 16, sizeof(name) - 1 - 16);
+    WriteArea(d, 0x08, a);
+    auto stats = ParseFigureStats(d);
+    REQUIRE_OR_RETURN(stats.has_value());
+    CHECK(stats->nickname == name);
+    // The lists show a crystal by its Imaginator's name (Core of Light #247); a blank crystal,
+    // whose areas were never written, has none and keeps the catalog's way: its entry for this
+    // variant word (0x5202 is "Air Ninja"), else none.
+    CHECK(FigureDisplayName(d) == name);
+    CHECK(FigureDisplayName(CreateBlankFigure(682, 0x5202, {0x41, 0x42, 0x43, 0x45})) == "Air Ninja");
+    CHECK(FigureDisplayName(CreateBlankFigure(682, 0x5300, {0x41, 0x42, 0x43, 0x46})).empty());
+
+    a[0x40] = 0xC3;  // a lead byte without its continuation
+    a[0x41] = 'X';
+    a[0x42] = 0x00;
+    WriteArea(d, 0x08, a);
+    stats = ParseFigureStats(d);
+    REQUIRE_OR_RETURN(stats.has_value());
+    CHECK(stats->nickname == std::string(name, 16) + "X");
+
+    const char c1[] = "A\xC2\x85" "B\xC2\xA0" "C";  // a C1 control (NEL) goes, a no-break space stays
+    std::memset(&a[0x20], 0, 0x10);
+    std::memset(&a[0x40], 0, 0x10);
+    std::memcpy(&a[0x20], c1, sizeof(c1) - 1);
+    WriteArea(d, 0x08, a);
+    stats = ParseFigureStats(d);
+    REQUIRE_OR_RETURN(stats.has_value());
+    CHECK(stats->nickname == "AB\xC2\xA0" "C");
+  }
+
   // Full gold (Extras): both copies get it, everything else stays, and the headers still check
   // out; a figure never played is left alone.
   {
@@ -200,6 +440,67 @@ int main() {
                                     kBlockSize) == 0;
       CHECK(same == (block != 0x08 && block != 0x24));
     }
+  }
+
+  // Core of Light #193: a figure never played (both areas raw zeros) gets the save area the games write at a first
+  // save, in the second area with sequence 1, holding only the gold; its three checksums as the games write them
+  // (data blocks without the sector trailers: +0x0E the header with 05 00, +0x0C blocks 1-3, +0x0A blocks 4-6 and
+  // 0xE0 zeros). Then it's an ordinary figure: a second call refuses, SetFigureGold works on it.
+  {
+    FigureData d = CreateBlankFigure(1, 0);
+    CHECK(!ParseFigureStats(d).has_value());
+    CHECK(CreateFigureSaveArea(d, kMaxFigureGold));
+    auto stats = ParseFigureStats(d);
+    REQUIRE_OR_RETURN(stats.has_value());
+    CHECK(stats->gold == kMaxFigureGold);
+    CHECK(stats->xp == 0);
+    CHECK(stats->level == 1);
+    for (uint8_t block = 0x08; block < 0x24; ++block) {  // the first area untouched
+      bool zero = true;
+      for (size_t k = 0; k < kBlockSize; ++k) zero = zero && d[size_t(block) * kBlockSize + k] == 0;
+      CHECK(zero || (block + 1) % 4 == 0);
+    }
+    std::array<uint8_t, 7 * kBlockSize> area{};
+    const uint8_t blocks[7] = {0x24, 0x25, 0x26, 0x28, 0x29, 0x2A, 0x2C};
+    for (size_t i = 0; i < 7; ++i) {
+      const auto plain = DecryptFigureBlock(d, blocks[i]);
+      REQUIRE_OR_RETURN(plain.has_value());
+      std::memcpy(area.data() + i * kBlockSize, plain->data(), kBlockSize);
+    }
+    CHECK(area[0x09] == 1);
+    CHECK((area[0x03] | (area[0x04] << 8)) == kMaxFigureGold);
+    FigureBlock header{};
+    std::memcpy(header.data(), area.data(), kBlockSize);
+    header[0x0E] = 0x05;
+    header[0x0F] = 0x00;
+    CHECK((area[0x0E] | (area[0x0F] << 8)) == FigureCrc16(header.data(), header.size()));
+    CHECK((area[0x0C] | (area[0x0D] << 8)) == FigureCrc16(area.data() + kBlockSize, 3 * kBlockSize));
+    std::array<uint8_t, 0x110> tail{};
+    std::memcpy(tail.data(), area.data() + 4 * kBlockSize, 3 * kBlockSize);
+    CHECK((area[0x0A] | (area[0x0B] << 8)) == FigureCrc16(tail.data(), tail.size()));
+    CHECK(!CreateFigureSaveArea(d, 100));  // not blank any more
+    CHECK(SetFigureGold(d, 100));
+    stats = ParseFigureStats(d);
+    REQUIRE_OR_RETURN(stats.has_value());
+    CHECK(stats->gold == 100);
+  }
+
+  // Core of Light #215: a chase figure as it leaves its pack, level 5 (6000 XP) and 2100 gold, in the same first save
+  // area; XP past Spyro's Adventure's part (33000) is cut there.
+  {
+    FigureData d = CreateBlankFigure(21, 0);
+    CHECK(CreateFigureSaveArea(d, kChaseStartGold, kChaseStartXp));
+    auto stats = ParseFigureStats(d);
+    REQUIRE_OR_RETURN(stats.has_value());
+    CHECK(stats->xp == 6000);
+    CHECK(stats->level == 5);
+    CHECK(stats->gold == 2100);
+    FigureData big = CreateBlankFigure(21, 0);
+    CHECK(CreateFigureSaveArea(big, 0, 99999));
+    stats = ParseFigureStats(big);
+    REQUIRE_OR_RETURN(stats.has_value());
+    CHECK(stats->xp == 33000);
+    CHECK(stats->level == 10);
   }
 
   return Finish("figure_stats");

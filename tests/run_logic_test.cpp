@@ -1,13 +1,612 @@
 // run_logic: the plain rules of a run (Core of Light #71 / #52) without the menu or ReXGlue.
 
+#include <memory>
 #include <string>
+#include <string_view>
+#include <vector>
 
+#include "portal/figure_catalog.h"
+#include "portal/figure_info.h"
 #include "portal/run_logic.h"
+#include "portal/run_way_text.h"
 #include "test_util.h"
 
+using namespace skylanders::portal;  // the catalog (the figures the run locks)
 using namespace skylanders::portal::run;
 
+namespace {
+
+// 0, 1, 2, ...: a different Skylander each time, the same in every test run.
+Random Counting() {
+  auto next = std::make_shared<uint32_t>(0);
+  return [next] { return (*next)++; };
+}
+
+size_t Locked(std::string_view game, std::string_view open) {
+  size_t left = 0;
+  for (const std::string& name : RewardCandidates(game)) left += ListHas(open, name) ? 0 : 1;
+  return left;
+}
+
+// Core of Light #263: a Nuzlocke run.
+void TestNuzlocke() {
+  const std::string_view game = "Giants";
+  const std::vector<std::string> story = {"Level_201", "Level_202", "Level_203"};
+  RunState s;
+  s.nuzlocke = true;
+  // The packs: three different Skylanders of three elements, the same ones until one is opened.
+  CHECK(DealPacks(s, game, 0, Counting()));
+  const auto packs = SplitList(s.packs);
+  CHECK(packs.size() == kPacks);
+  CHECK(packs[0] != packs[1] && packs[1] != packs[2] && packs[0] != packs[2]);
+  const std::string before = s.packs;
+  CHECK(DealPacks(s, game, 0, Counting()) && s.packs == before);
+  // Drawn again as often as allowed, not more.
+  CHECK(!RedrawPacks(s, game, 0, 0, Counting()) && s.packs == before);
+  uint32_t next = 1000;
+  CHECK(RedrawPacks(s, game, 0, 1, [&next] { return next += 7; }) && s.redrawn == 1);
+  CHECK(!RedrawPacks(s, game, 0, 1, Counting()));
+  {
+    // Packs dealt for a later game: here only Skylanders this one has.
+    RunState other;
+    other.nuzlocke = true;
+    other.packs = "Snap Shot;Spyro;Wash Buckler";
+    CHECK(DealPacks(other, "Spyro's Adventure", 0, Counting()));
+    const auto dealt = SplitList(other.packs);
+    CHECK(dealt.size() == kPacks && ListHas(other.packs, "Spyro"));
+    CHECK(!ListHas(other.packs, "Snap Shot") && !ListHas(other.packs, "Wash Buckler"));
+    // The second player first: the first one still has a pack to open, the second none.
+    CHECK(!OpenPack(other, 1, 0).empty());
+    CHECK(!DealPacks(other, "Spyro's Adventure", 1, Counting()));
+    CHECK(DealPacks(other, "Spyro's Adventure", 0, Counting()));
+    // Who fell can't be bought back, nor come out of a pack.
+    RunState shop;
+    shop.nuzlocke = true;
+    shop.fallen = "Bash";
+    shop.shop = shop.packs = "Bash";
+    shop.coins = 500;
+    CHECK(!Buy(shop, "Bash") && OpenPack(shop, 0, 0).empty());
+    CHECK(RunLost(shop));
+    shop.shop = "Bash;Zap";
+    CHECK(!RunLost(shop));
+    shop.coins = 0;
+    CHECK(RunLost(shop));
+    // A file a power cut left.
+    CHECK(IsWholeRunText(FormatRunState(shop)) && IsWholeRunText(FormatRunState({})));
+    CHECK(!IsWholeRunText("") && !IsWholeRunText("open=Bash") && !IsWholeRunText(std::string(40, '\0')));
+  }
+  CHECK(OpenPack(s, 0, 3).empty() && s.starters == 0);
+  const std::string first = OpenPack(s, 0, 1);
+  CHECK(!first.empty() && s.open == first && s.packs.empty() && s.starters == 1);
+  CHECK(!DealPacks(s, game, 0, Counting()));  // the first player has one
+  RunState two = s;
+  CHECK(DealPacks(two, game, 1, Counting()) && !ListHas(two.packs, first));  // the second player's packs
+
+  // One new Skylander per level, no starters for free.
+  const auto freed = FinishLevel(s, game, "Level_201", story, {}, Counting());
+  CHECK(freed.size() == 1 && SplitList(s.open).size() == 2);
+  CHECK(!ListHas(s.open, "Tree Rex") || first == "Tree Rex" || freed[0] == "Tree Rex");
+  CHECK(FinishLevel(s, game, "Level_201", story, {}, Counting()).empty());
+  // A choice instead.
+  RunState pick = s;
+  CHECK(FinishLevel(pick, game, "Level_202", story, {true, true, false}, Counting()).empty());
+  CHECK(pick.picks == 1 && SplitList(pick.offer).size() == kOfferSize);
+
+  // Fallen: gone, never offered or dealt again, also after the file was read back.
+  CHECK(!Fall(s, "Nobody"));
+  CHECK(Fall(s, NameKey(first), "Shattered; Island|", 6));
+  CHECK(!ListHas(s.open, first) && s.fallen == first && !RunLost(s));
+  CHECK(!Fall(s, first));
+  RunState back = ParseRunState(FormatRunState(s));
+  CHECK(back.fallen == s.fallen && back.starters == 1 && back.redrawn == 1);
+  CHECK(GraveOf(back, first).place == "Shattered  Island " && GraveOf(back, first).level == 6);
+  CHECK(GraveOf(back, "Nobody").place.empty() && !GraveOf(back, "Nobody").level);
+  back.nuzlocke = true;
+  for (int i = 0; i < 400; ++i) {
+    back.done.clear();
+    FinishLevel(back, game, "Level_202", story, {true, false, true}, Counting());
+    CHECK(!ListHas(back.shop, first));
+  }
+  CHECK(!ListHas(back.open, first));
+  CHECK(Fall(s, freed[0]) && RunLost(s));
+  CHECK(GraveOf(s, freed[0]).place.empty() && GraveOf(s, first).level == 6);
+  s.picks = 1;
+  CHECK(!RunLost(s));  // a choice still waits
+
+  // Nobody falls in a Soul Gem run.
+  RunState gems;
+  gems.open = "Bash";
+  CHECK(!Fall(gems, "Bash") && gems.open == "Bash" && !DealPacks(gems, game, 0, Counting()));
+}
+
+constexpr std::string_view kGames[] = {"Spyro's Adventure", "Giants", "Swap Force", "Trap Team", "SuperChargers", "Imaginators"};
+
+// A Nuzlocke run by finished levels, the default: to the byte what it was before there was a choice.
+void TestNuzlockeByLevels() {
+  for (const std::string_view game : kGames) {
+    std::vector<std::string> story;
+    for (int i = 1; i <= 12; ++i) story.push_back("Level_" + std::to_string(100 + i));
+    const std::vector<std::string> all = NuzlockeCandidates(game);
+    RunState s;
+    s.nuzlocke = true;
+    s.open = "Bash";
+    s.starters = 1;
+    const Random random = Counting();
+    std::string open = s.open, done;
+    uint32_t n = 0;
+    for (const std::string& level : story) {
+      // One of everyone the game has, those with a Soul Gem too.
+      const std::string expected = PickReward(all, open, n++);
+      CHECK(FinishLevel(s, game, level, story, {}, random) == std::vector<std::string>{expected});
+      open = ListAdd(open, expected);
+      done = ListAdd(done, LevelKey(game, level));
+      CHECK(!FindGem(s, game, "Chop Chop") && !FindGem(s, game, "Ambush"));  // Soul Gems bring nobody
+      CHECK(FormatRunState(s) == "open=" + open + "\ndone=" + done + "\nstarters=1\n");
+    }
+    // The choice and the shop have everyone too.
+    RunState choice;
+    choice.nuzlocke = true;
+    uint32_t last = uint32_t(all.size()) - 1;
+    FinishLevel(choice, game, "Level_101", story, {true, true, true}, [&last] { return last; });
+    CHECK(choice.picks == 1 && SplitList(choice.offer).size() == kOfferSize && SplitList(choice.shop).size() == kShopSize);
+    CHECK(ListHas(choice.offer, all.back()));
+  }
+}
+
+// By Soul Gems.
+void TestNuzlockeByGems() {
+  for (const std::string_view game : kGames) {
+    std::vector<std::string> story;
+    for (int i = 1; i <= 12; ++i) story.push_back("Level_" + std::to_string(100 + i));
+    story.push_back("Level_Hub");  // never finished, doesn't count
+    std::vector<std::string> with_gem, without;
+    for (const std::string& name : NuzlockeCandidates(game)) (HasSoulGem(game, name) ? with_gem : without).push_back(name);
+    CHECK(with_gem.size() >= 10 && without.size() >= 4);
+
+    // The first Skylander comes from a pack, and the packs have everyone.
+    RunState s;
+    s.nuzlocke = true;
+    CHECK(DealPacks(s, game, 0, Counting()));
+    ChooseWay(s, true);
+    CHECK(s.gems && SplitList(s.packs).size() == kPacks);
+    const std::string first = OpenPack(s, 0, 0);
+    CHECK(!first.empty() && s.open == first);
+
+    // Two fall: one with a gem that was found, one without.
+    std::string gem = with_gem[1] == first ? with_gem[2] : with_gem[1], fallen_gemless;
+    CHECK(FindGem(s, game, NameKey(gem)));  // in any spelling, kept in the catalog's
+    CHECK(SplitList(s.open).back() == gem);
+    CHECK(!FindGem(s, game, gem) && SplitList(s.open).size() == 2);  // once
+    CHECK(Fall(s, gem, "Somewhere", 3));
+    CHECK(!FindGem(s, game, gem) && !ListHas(s.open, gem) && ListHas(s.fallen, gem));  // a fallen one's gem: nobody
+    // Imaginators' battle class gems and an unknown name.
+    CHECK(!FindGem(s, game, "Brawler") && !FindGem(s, game, "toy 999") && !FindGem(s, game, ""));
+
+    const Random random = Counting();
+    for (const std::string& level : story) {
+      if (IsHubLevel(level)) continue;
+      size_t left = 0;
+      for (const std::string& name : without) left += ListHas(s.open, name) || ListHas(s.fallen, name) ? 0 : 1;
+      size_t levels_left = 0;
+      for (const std::string& name : story) levels_left += !IsHubLevel(name) && FirstFinish(game, name, s.done) ? 1 : 0;
+      const auto freed = FinishLevel(s, game, level, story, {}, random);
+      CHECK(freed.size() == RewardCount(left, levels_left));  // spread as in a Soul Gem run
+      for (const std::string& name : freed) CHECK(!HasSoulGem(game, name));
+      CHECK(FinishLevel(s, game, level, story, {}, random).empty());  // played again
+      if (fallen_gemless.empty() && !freed.empty()) CHECK(Fall(s, fallen_gemless = freed[0]));
+    }
+    // By the last story level everyone without a gem was there, and the gems bring all the others.
+    for (const std::string& name : without) CHECK(ListHas(s.open, name) || name == fallen_gemless);
+    for (const std::string& name : with_gem) CHECK(FindGem(s, game, name) == (name != first && name != gem));
+    for (const std::string& name : NuzlockeCandidates(game)) CHECK(ListHas(s.open, name) != ListHas(s.fallen, name));
+    CHECK(SplitList(s.fallen).size() == 2);
+
+    // The choice of three and the shop: those without a gem, as in a Soul Gem run, and choosing reaches all of them.
+    RunState pick;
+    pick.nuzlocke = pick.gems = true;
+    const Random draw = Counting();
+    for (const std::string& level : story) {
+      FinishLevel(pick, game, level, story, {false, true, true}, draw);
+      for (const std::string& name : SplitList(pick.shop)) CHECK(!HasSoulGem(game, name));
+      while (pick.picks > 0) {
+        for (const std::string& name : SplitList(pick.offer)) CHECK(!HasSoulGem(game, name));
+        CHECK(TakeOffer(pick, game, SplitList(pick.offer).front(), draw));
+      }
+    }
+    CHECK(SplitList(pick.open).size() == without.size());
+  }
+
+  // A later game brings those whose gems weren't found in the one before with its levels.
+  RunState s;
+  s.nuzlocke = s.gems = true;
+  FinishLevel(s, "Giants", "Level_201", {"Level_201"}, {}, Counting());
+  CHECK(ListHas(s.open, "Chop Chop") && ListHas(s.open, "Cynder") && !ListHas(s.open, "Jet-Vac"));
+
+  // Only who the menu can put on, by a gem too.
+  RunState few;
+  few.nuzlocke = few.gems = true;
+  few.only = {"ambush", "bash"};
+  CHECK(!FindGem(few, "Imaginators", "King Pen") && FindGem(few, "Imaginators", "Ambush"));
+  // Not a later game's.
+  RunState early;
+  early.nuzlocke = early.gems = true;
+  CHECK(!FindGem(early, "Giants", "Ambush") && FindGem(early, "Giants", "Eye-Brawl") && early.open == "Eye Brawl");
+
+  // A Soul Gem run is as it was: its find brings the starters into the list, a starter's gem nobody.
+  RunState gems;
+  CHECK(!FindGem(gems, "Giants", "Jet-Vac") && !FindGem(gems, "Giants", "") && gems.open.empty());
+  CHECK(FindGem(gems, "Giants", "Hot Dog") && gems.open == "Hot Dog;Tree Rex;Jet-Vac;Cynder");
+  CHECK(!FindGem(gems, "Giants", "Hot Dog"));
+  CHECK(FormatRunState(gems) == "open=Hot Dog;Tree Rex;Jet-Vac;Cynder\ndone=\n");
+}
+
+// How the choice is kept: with the run, from its beginning to its end.
+void TestWaySetting() {
+  // A run file from before: by finished levels, whatever the setting says by now, and written back as it was.
+  const std::string old = "open=Bash\ndone=Giants/Level_201\nstarters=1\n";
+  RunState before = ParseRunState(old);
+  before.nuzlocke = true;
+  CHECK(!before.gems && RunBegun(before));
+  ChooseWay(before, true);
+  CHECK(!before.gems && FormatRunState(before) == old);
+  CHECK(!FindGem(before, "Giants", "Jet-Vac"));
+  CHECK(!ParseRunState("way=levels\n").gems && !ParseRunState("way=\n").gems);
+
+  // Not begun yet, packs dealt or not: the setting counts. Begun: no more.
+  RunState s;
+  s.nuzlocke = true;
+  CHECK(!RunBegun(s));
+  DealPacks(s, "Giants", 0, Counting());
+  ChooseWay(s, true);
+  ChooseWay(s, false);
+  CHECK(!s.gems && !RunBegun(s));
+  ChooseWay(s, true);
+  CHECK(!OpenPack(s, 0, 0).empty() && RunBegun(s));
+  ChooseWay(s, false);
+  CHECK(s.gems);
+  RunState back = ParseRunState(FormatRunState(s));
+  back.nuzlocke = true;
+  CHECK(back.gems && FormatRunState(back).ends_with("way=gems\n") && IsWholeRunText(FormatRunState(back)));
+  Fall(back, back.open);
+  ChooseWay(back, false);
+  CHECK(back.gems);  // everyone fell: still that run
+  // A Soul Gem run has no such line.
+  RunState other;
+  ChooseWay(other, true);
+  CHECK(!other.gems);
+
+  // The row on the page: its line only, and the file of the profile knows it.
+  ModePage page({{"run_soul_gems", "false"}, {"run_nuzlocke", "true"}, {"run_nuzlocke_gems", "false"}});
+  page.Switch("run_nuzlocke_gems");
+  CHECK(page.On("run_nuzlocke_gems") && page.mode() == Mode::kNuzlocke);
+  CHECK(page.FileText("run_nuzlocke=true\n") == "run_nuzlocke=true\nrun_nuzlocke_gems=true\n");
+  CHECK(ParseModeFile("run_nuzlocke_gems=true\n").size() == 1);
+  page.Switch("run_nuzlocke_gems");
+  CHECK(page.Changes().empty());
+}
+
+// The row's texts: both languages, UTF-8 letters counted, short enough for its place.
+void TestWayTexts() {
+  using namespace skylanders::run_way_text;
+  CHECK(std::string_view(kTitle.In(false)) == "New Skylanders" && std::string_view(kTitle.In(true)) == "Neue Skylander");
+  CHECK(std::string_view(kLevels.In(false)) == "Finished levels" && std::string_view(kLevels.In(true)) == "Geschaffte Level");
+  CHECK(std::string_view(kGems.In(false)) == "Soul Gems" && std::string_view(kGems.In(true)) == "Seelensteine");
+  CHECK(std::string_view(kNextRun.In(true)).find("n\xC3\xA4" "chsten") != std::string_view::npos);
+  CHECK(std::string_view(kNuzlockeInfo.In(true)).find("f\xC3\xA4llt") != std::string_view::npos);
+  for (const Line* line : {&kTitle, &kLevels, &kGems, &kLevelsInfo, &kGemsInfo, &kNextRun, &kNuzlockeInfo}) {
+    const std::string_view english = line->In(false), german = line->In(true);
+    CHECK(!english.empty() && !german.empty() && english != german);
+    for (const char c : english) CHECK(static_cast<unsigned char>(c) < 0x80);
+    if (line == &kNuzlockeInfo) continue;  // drawn smaller when it is too long
+    for (const std::string_view text : {english, german}) {
+      size_t letters = 0;
+      for (const char c : text) letters += (static_cast<unsigned char>(c) & 0xC0) != 0x80 ? 1 : 0;
+      CHECK(letters <= 50);
+    }
+  }
+}
+
+// The profile's game mode file.
+void TestModeFile() {
+  CHECK(ParseModeFile("").empty());
+  const auto mode = ParseModeFile("# mine\r\nrun_soul_gems=true\r\nrun_team_size=3\nother=1\nrun_shop=\nrun_soul_gems=false\n");
+  CHECK(mode.size() == 2);
+  for (const auto& [name, value] : mode) CHECK(name == "run_soul_gems" ? value == "false" : name == "run_team_size" && value == "3");
+  CHECK(SetModeLine("", "run_shop", "true") == "run_shop=true\n");
+  // Lines of a newer version and other settings stay; a setting has one line.
+  CHECK(SetModeLine("new_thing=2\nrun_shop=true\nrun_team_size=1", "run_shop", "false") ==
+        "new_thing=2\nrun_shop=false\nrun_team_size=1\n");
+  CHECK(SetModeLine("run_shop=true\nrun_shop=true\n", "run_shop", "false") == "run_shop=false\n");
+  CHECK(SetModeLine("run_shop_extra=1\n", "run_shop", "true") == "run_shop_extra=1\nrun_shop=true\n");
+}
+
+// The settings of a game mode, as the file has them.
+ModeValues Settings(const char* gems, const char* nuzlocke, const char* limit, const char* no_healing) {
+  return {{"run_soul_gems", gems}, {"run_nuzlocke", nuzlocke}, {"run_team_size", limit}, {"run_no_healing", no_healing}};
+}
+
+// The four game modes: what the settings say, and every change between them.
+void TestChangeMode() {
+  using enum Mode;
+  const ModeValues normal = Settings("false", "false", "0", "false");
+  CHECK(ModeOf({}) == kNormal && ModeOf(normal) == kNormal);
+  // A limit or no healing without a run is a challenge; a file from before with a 2 in the normal game too.
+  CHECK(ModeOf(Settings("false", "false", "2", "false")) == kChallenge && ModeOf({{"run_team_size", "2"}}) == kChallenge);
+  CHECK(ModeOf(Settings("false", "false", "0", "true")) == kChallenge && ModeOf({{"run_no_healing", "true"}}) == kChallenge);
+  CHECK(ModeOf({{"run_team_size", ""}}) == kNormal && ModeOf({{"run_team_size", "x"}}) == kNormal && ModeOf({{"run_team_size", "-1"}}) == kNormal);
+  CHECK(ModeOf(Settings("true", "false", "2", "true")) == kSoulGems && ModeOf(Settings("true", "true", "0", "false")) == kNuzlocke);
+
+  CHECK(NextMode(kNormal, true) == kChallenge && NextMode(kChallenge, true) == kSoulGems && NextMode(kSoulGems, true) == kNuzlocke);
+  CHECK(NextMode(kNuzlocke, true) == kNormal && NextMode(kSoulGems, false) == kNormal && NextMode(kNuzlocke, false) == kNormal);
+
+  // From each mode, without rules and with, to each.
+  struct Change {
+    ModeValues from;
+    Mode to;
+    ModeValues after;
+  };
+  const ModeValues gems = Settings("true", "false", "0", "false"), nuzlocke = Settings("false", "true", "0", "false");
+  const ModeValues challenge = Settings("false", "false", "3", "false");
+  const Change changes[] = {
+      {normal, kNormal, normal},
+      {normal, kChallenge, challenge},
+      {normal, kSoulGems, gems},
+      {normal, kNuzlocke, nuzlocke},
+      {Settings("false", "false", "2", "true"), kNormal, normal},
+      {Settings("false", "false", "0", "true"), kNormal, normal},
+      {Settings("false", "false", "2", "true"), kChallenge, Settings("false", "false", "2", "true")},
+      {Settings("false", "false", "0", "true"), kChallenge, Settings("false", "false", "0", "true")},
+      {Settings("false", "false", "2", "true"), kSoulGems, gems},
+      {Settings("false", "false", "2", "true"), kNuzlocke, nuzlocke},
+      {gems, kNormal, normal},
+      {gems, kChallenge, challenge},
+      {gems, kSoulGems, gems},
+      {gems, kNuzlocke, nuzlocke},
+      {Settings("true", "false", "2", "true"), kNormal, normal},
+      {Settings("true", "false", "2", "false"), kChallenge, Settings("false", "false", "2", "false")},
+      {Settings("true", "false", "2", "true"), kSoulGems, Settings("true", "false", "2", "true")},
+      {Settings("true", "false", "2", "true"), kNuzlocke, Settings("false", "true", "2", "true")},
+      {nuzlocke, kNormal, normal},
+      {nuzlocke, kChallenge, challenge},
+      {nuzlocke, kSoulGems, gems},
+      {nuzlocke, kNuzlocke, nuzlocke},
+      {Settings("false", "true", "2", "true"), kNormal, normal},
+      {Settings("false", "true", "0", "true"), kChallenge, Settings("false", "false", "0", "true")},
+      {Settings("false", "true", "2", "true"), kSoulGems, Settings("true", "false", "2", "true")},
+  };
+  for (const Change& change : changes) {
+    CHECK(ChangeMode(change.from, change.to) == change.after);
+    CHECK(ModeOf(change.after) == change.to);
+  }
+  // Once round leaves nothing behind.
+  ModeValues round = normal;
+  for (int i = 0; i < 4; ++i) round = ChangeMode(round, NextMode(ModeOf(round), true));
+  CHECK(round == normal);
+
+  // Settings of the mode that is chosen, and lines nobody here knows, stay as they are.
+  const ModeValues more = {{"new_thing", "7"}, {"run_team_size", "2"}, {"run_shop", "true"}};
+  CHECK(ChangeMode(more, kNormal) ==
+        ModeValues({{"new_thing", "7"}, {"run_team_size", "0"}, {"run_shop", "true"}, {"run_soul_gems", "false"}, {"run_nuzlocke", "false"},
+                    {"run_no_healing", "false"}}));
+  CHECK(ChangeMode({}, kNuzlocke) == ModeValues({{"run_soul_gems", "false"}, {"run_nuzlocke", "true"}}));
+}
+
+// The rows of a challenge's own rules.
+void TestChallengeRules() {
+  // 1 to 6 and round; no limit only with no healing or in a run.
+  for (int size = 1; size <= 6; ++size) {
+    const ModeValues now = Settings("false", "false", std::to_string(size).c_str(), "false");
+    CHECK(NextTeamSize(now, 1) == size % 6 + 1 && NextTeamSize(now, -1) == (size == 1 ? 6 : size - 1));
+  }
+  for (const ModeValues& now : {Settings("false", "false", "6", "true"), Settings("true", "false", "6", "false"), Settings("false", "true", "6", "false")}) {
+    CHECK(NextTeamSize(now, 1) == 0 && NextTeamSize(now, -1) == 5);
+  }
+  CHECK(NextTeamSize(Settings("false", "false", "0", "true"), 1) == 1 && NextTeamSize(Settings("true", "false", "0", "false"), -1) == 6);
+  CHECK(NextTeamSize(Settings("false", "false", "0", "false"), 1) == 1 && NextTeamSize(Settings("false", "false", "0", "false"), -1) == 6);
+
+  CHECK(SetNoHealing(Settings("false", "false", "2", "false"), true) == Settings("false", "false", "2", "true"));
+  CHECK(SetNoHealing(Settings("false", "false", "2", "true"), false) == Settings("false", "false", "2", "false"));
+  // Its only rule goes: a limit instead, or it would be the normal game. A run needs none.
+  CHECK(SetNoHealing(Settings("false", "false", "0", "true"), false) == Settings("false", "false", "3", "false"));
+  CHECK(SetNoHealing(Settings("true", "false", "0", "true"), false) == Settings("true", "false", "0", "false"));
+}
+
+// What the player reads about a limit.
+void TestLimitTexts() {
+  CHECK(TeamFullText(1, false) == "At most 1 Skylander per level. Change it: Options > Game mode.");
+  CHECK(TeamFullText(3, false) == "At most 3 different Skylanders per level. Change it: Options > Game mode.");
+  CHECK(TeamFullText(1, true) == "H\xC3\xB6" "chstens 1 Skylander pro Level. \xC3\x84ndern: Optionen > Spielmodus.");
+  CHECK(TeamFullText(3, true) == "H\xC3\xB6" "chstens 3 verschiedene Skylander pro Level. \xC3\x84ndern: Optionen > Spielmodus.");
+
+  CHECK(ChallengeText(1, false) == "Challenge is on: at most 1 Skylander per level. Change it: Options > Game mode.");
+  CHECK(ChallengeText(2, false) == "Challenge is on: at most 2 Skylanders per level. Change it: Options > Game mode.");
+  CHECK(ChallengeText(1, true) ==
+        "Herausforderung ist an: h\xC3\xB6" "chstens 1 Skylander pro Level. \xC3\x84ndern: Optionen > Spielmodus.");
+
+  // A limit from before next to the normal game: said until the line is there.
+  const std::string old_file = "run_soul_gems=false\r\nrun_team_size=1\r\n";
+  const ModeValues limit = Settings("false", "false", "1", "false");
+  CHECK(ChallengeUntold(limit, old_file) && ChallengeUntold(limit, ""));
+  for (const std::string& before : {old_file, std::string()}) {
+    const std::string told = SetModeLine(before, kChallengeTold, "true");
+    CHECK(!ChallengeUntold(limit, told) && ParseModeFile(told) == ParseModeFile(before));
+  }
+  CHECK(ChallengeUntold(limit, "not_challenge_told=true\n"));
+  // Not in a run, without a limit, or in the normal game.
+  CHECK(!ChallengeUntold(Settings("true", "false", "1", "false"), "") && !ChallengeUntold(Settings("false", "true", "1", "false"), ""));
+  CHECK(!ChallengeUntold(Settings("false", "false", "0", "true"), "") && !ChallengeUntold(Settings("false", "false", "0", "false"), ""));
+}
+
+// The page "Game mode": a copy, stored in one go.
+void TestModePage() {
+  using enum Mode;
+  const std::string crlf = "run_soul_gems=true\r\nrun_shop=true\r\nnew_thing=7\r\nrun_team_size=1\nrun_team_size=2";
+  for (const std::string& file : {std::string(), crlf}) {
+    for (const ModeValues& opened : {Settings("false", "false", "0", "false"), Settings("false", "false", "2", "true"),
+                                     Settings("true", "false", "2", "false"), Settings("false", "true", "5", "true")}) {
+      ModePage page(opened);
+      CHECK(page.Changes().empty() && page.FileText(file) == file);
+      // Once round: as it was opened, a run's own limit too, and the file the same to the byte.
+      for (int i = 0; i < 4; ++i) {
+        if (i) CHECK(page.mode() != ModeOf(opened) && !page.Changes().empty() && page.FileText(file) != file);
+        page.StepMode(true);
+      }
+      CHECK(page.values() == opened && page.Changes().empty() && page.FileText(file) == file);
+    }
+  }
+  // Past a mode with something set there, and round again: what the page was opened with.
+  ModePage page(Settings("true", "false", "2", "false"));
+  page.StepTeamSize();
+  CHECK(page.Number("run_team_size") == 3 && page.Changes() == ModeValues({{"run_team_size", "3"}}));
+  page.StepMode(true);
+  CHECK(page.values() == Settings("false", "true", "2", "false"));
+  page.StepMode(true);
+  CHECK(page.values() == Settings("false", "false", "0", "false"));
+  page.StepMode(true);
+  CHECK(page.mode() == kChallenge && page.Number("run_team_size") == 2);
+  page.SwitchNoHealing();
+  CHECK(page.On("run_no_healing") && page.TurnsOn("run_no_healing"));
+  // One text for all of it: the lines that are there replaced, the others added, everything else kept.
+  CHECK(page.FileText("run_soul_gems=true\nnew_thing=7\nrun_team_size=2\n") ==
+        "run_soul_gems=false\nnew_thing=7\nrun_team_size=2\nrun_nuzlocke=false\nrun_no_healing=true\n");
+  page.StepMode(false);
+  CHECK(page.mode() == kSoulGems && page.Changes().empty());
+  // Nuzlocke not offered: the normal game comes after the Soul Gem run.
+  page.StepMode(false);
+  CHECK(page.mode() == kNormal);
+
+  // A switch alone: its line only. The first time every setting.
+  ModePage shop({{"run_soul_gems", "true"}, {"run_nuzlocke", "false"}, {"run_shop", "false"}, {"run_redraw", "3"}});
+  shop.Switch("run_shop");
+  shop.StepRedraw();
+  CHECK(shop.On("run_shop") && shop.Number("run_redraw") == 0);
+  CHECK(shop.FileText("run_level_pick=true\n") == "run_level_pick=true\nrun_shop=true\nrun_redraw=0\n");
+  CHECK(shop.FileText("") == "run_soul_gems=true\nrun_nuzlocke=false\nrun_shop=true\nrun_redraw=0\n");
+  CHECK(shop.FileText("challenge_told=true\n") == "challenge_told=true\n" + shop.FileText(""));
+  shop.Switch("run_shop");
+  CHECK(shop.Changes() == ModeValues({{"run_redraw", "0"}}));
+}
+
+// Core of Light #284: choosing after a level, coins, the shop.
+void TestChoices() {
+  const std::string_view game = "Giants";
+  std::vector<std::string> story;
+  for (int i = 1; i <= 16; ++i) story.push_back("Level_" + std::to_string(200 + i));
+  const size_t all = Locked(game, "");
+  const size_t per_level = RewardCount(all, story.size());
+  CHECK(per_level >= 2);  // both ways differ only then
+
+  {
+    // The run as it was: all at random, no choice, no coins, and a file an older version reads.
+    RunState s;
+    const auto freed = FinishLevel(s, game, "Level_201", story, {}, Counting());
+    CHECK(freed.size() == per_level);
+    CHECK(s.picks == 0 && s.offer.empty() && s.coins == 0 && s.shop.empty());
+    CHECK(FormatRunState(s) == "open=" + s.open + "\ndone=Giants/Level_201\n");
+    CHECK(FinishLevel(s, game, "Level_201", story, {}, Counting()).empty());  // played again
+    CHECK(FinishLevel(s, game, "Level_Hub_2_Stage_4", story, {}, Counting()).empty());
+  }
+  {
+    // Both ways on: one is chosen, the rest come at random.
+    RunState s;
+    const auto freed = FinishLevel(s, game, "Level_201", story, {true, true, false}, Counting());
+    CHECK(freed.size() == per_level - 1);
+    CHECK(s.picks == 1);
+    const auto offer = SplitList(s.offer);
+    CHECK(offer.size() == kOfferSize);
+    for (const std::string& name : offer) CHECK(!ListHas(s.open, name));
+    CHECK(!TakeOffer(s, game, "Tree Rex", Counting()));  // a starter, not offered
+    RunState found = s;
+    found.open = ListAdd(found.open, offer[1]);  // came free some other way before the choice
+    CHECK(!TakeOffer(found, game, offer[1], Counting()) && found.picks == 1);
+    CHECK(TakeOffer(s, game, NameKey(offer[1]), Counting()));
+    CHECK(ListHas(s.open, offer[1]) && !ListHas(s.open, offer[0]));
+    CHECK(s.picks == 0 && s.offer.empty());
+    CHECK(!TakeOffer(s, game, offer[0], Counting()) && !DeclineOffer(s, game, Counting()));
+  }
+  {
+    // Only choosing: every Skylander of the level is a choice, and saying no twice pays for one in the shop.
+    RunState s;
+    CHECK(FinishLevel(s, game, "Level_201", story, {false, true, false}, Counting()).empty());
+    CHECK(s.picks == per_level);
+    CHECK(DeclineOffer(s, game, Counting()));
+    CHECK(s.coins == kCoinsDeclined && s.picks == per_level - 1);
+    CHECK(SplitList(s.offer).size() == kOfferSize);
+    CHECK(DeclineOffer(s, game, Counting()));
+    CHECK(s.coins == kShopPrice);
+  }
+  {
+    // Neither: the level counts, nobody comes.
+    RunState s;
+    CHECK(FinishLevel(s, game, "Level_201", story, {false, false, false}, Counting()).empty());
+    CHECK(s.picks == 0 && ListHas(s.done, "Giants/Level_201"));
+  }
+  {
+    // The shop: stock per level, one buy per price, the place stays empty.
+    RunState s;
+    const RunRules rules{false, false, true};
+    FinishLevel(s, game, "Level_201", story, rules, Counting());
+    CHECK(s.coins == kCoinsLevel);
+    const auto stock = SplitList(s.shop);
+    CHECK(stock.size() == kShopSize);
+    CHECK(!Buy(s, stock[0]));  // too few coins
+    CHECK(s.coins == kCoinsLevel && !ListHas(s.open, stock[0]));
+    s.coins = kShopPrice + 5;
+    CHECK(!Buy(s, "Tree Rex"));
+    CHECK(Buy(s, stock[0]));
+    CHECK(s.coins == 5 && ListHas(s.open, stock[0]) && SplitList(s.shop).size() == kShopSize - 1);
+    FinishLevel(s, game, "Level_202", story, rules, Counting());
+    CHECK(SplitList(s.shop).size() == kShopSize && !ListHas(s.shop, stock[0]));
+  }
+  {
+    // Kept in the file, and a file edited by hand can't break it.
+    RunState s;
+    FinishLevel(s, game, "Level_201", story, {true, true, true}, Counting());
+    const RunState back = ParseRunState(FormatRunState(s));
+    CHECK(back.open == s.open && back.offer == s.offer && back.shop == s.shop);
+    CHECK(back.coins == s.coins && back.picks == s.picks);
+    const RunState odd = ParseRunState("coins=-5\npicks=many\nopen=Bash\n");
+    CHECK(odd.coins == 0 && odd.picks == 0 && odd.open == "Bash");
+    CHECK(ParseRunState("coins=4000000000\n").coins == kMaxCoins);
+  }
+  {
+    // Another game is running: names it doesn't know are replaced, the others stay.
+    RunState s;
+    s.picks = 1;
+    s.offer = "Ambush;Bash;Zap";  // Ambush is a Sensei
+    RefreshOffer(s, "Spyro's Adventure", Counting());
+    CHECK(!ListHas(s.offer, "Ambush") && ListHas(s.offer, "Bash") && ListHas(s.offer, "Zap"));
+    // Everyone free: nothing is left to choose.
+    for (const std::string& name : RewardCandidates("Spyro's Adventure")) s.open = ListAdd(s.open, name);
+    RefreshOffer(s, "Spyro's Adventure", Counting());
+    CHECK(s.picks == 0 && s.offer.empty());
+  }
+  {
+    // Choosing through the whole story frees everyone, as the random way does.
+    RunState s;
+    const Random random = Counting();
+    for (const std::string& level : story) {
+      FinishLevel(s, game, level, story, {false, true, false}, random);
+      while (s.picks > 0) CHECK(TakeOffer(s, game, SplitList(s.offer).front(), random));
+    }
+    CHECK(Locked(game, s.open) == 0);
+  }
+}
+
+}  // namespace
+
 int main() {
+  TestChoices();
+  TestNuzlocke();
+  TestNuzlockeByLevels();
+  TestNuzlockeByGems();
+  TestWaySetting();
+  TestWayTexts();
+  TestModeFile();
+  TestChangeMode();
+  TestChallengeRules();
+  TestLimitTexts();
+  TestModePage();
   // Names compare by their letters and digits only.
   CHECK(NameKey("Jet-Vac") == "jetvac");
   CHECK(NameKey("Ka-Boom") == "kaboom");
@@ -24,6 +623,10 @@ int main() {
   CHECK(IsHubLevel("Overland_Map"));
   CHECK(IsHubLevel(""));
   CHECK(!IsHubLevel("Level_027"));
+  CHECK(IsVersusLevel("PvP_Level_001"));
+  CHECK(IsVersusLevel("PvP_Level_200_Two_Towers"));
+  CHECK(!IsVersusLevel("Level_027"));
+  CHECK(!IsVersusLevel(""));
   CHECK(!IsHubLevel("Level_210_TheVillage"));
   CHECK(!IsHubLevel("ww1"));
   CHECK(!IsHubLevel("Nat1"));
@@ -56,6 +659,135 @@ int main() {
   CHECK(ListAdd("", "Chop Chop") == "Chop Chop");
   CHECK(ListAdd("Chop Chop", "Bash") == "Chop Chop;Bash");
 
+  // A level's first finish brings a Skylander, a hub or a level finished before doesn't.
+  CHECK(FirstFinish("Spyro's Adventure", "Level_027", ""));
+  CHECK(FirstFinish("Spyro's Adventure", "Level_028", "Spyro's Adventure/Level_027"));
+  CHECK(!FirstFinish("Spyro's Adventure", "Level_027", "Spyro's Adventure/Level_026;Spyro's Adventure/Level_027"));
+  CHECK(FirstFinish("Giants", "Level_027", "Spyro's Adventure/Level_027"));  // another game's level
+  CHECK(!FirstFinish("Spyro's Adventure", "Level_Hub", ""));
+  CHECK(!FirstFinish("Swap Force", "town_state5", ""));
+  CHECK(!FirstFinish("Spyro's Adventure", "", ""));
+
+  // Spread over the story: the ones left over the levels left, rounded up; no level left: all.
+  CHECK(RewardCount(31, 16) == 2);
+  CHECK(RewardCount(5, 25) == 1);
+  CHECK(RewardCount(0, 10) == 0);
+  CHECK(RewardCount(3, 0) == 3);
+  CHECK(RewardCount(80, 20) == 4);
+  CHECK(RewardCount(81, 20) == 5);
+
+  // The run's state as text, one for all six games.
+  {
+    const RunState s = ParseRunState("open=Chop Chop;Bash\r\ndone=Spyro's Adventure/Level_027\nother=1\n");
+    CHECK(s.open == "Chop Chop;Bash");
+    CHECK(s.done == "Spyro's Adventure/Level_027");
+    CHECK(FormatRunState(s) == "open=Chop Chop;Bash\ndone=Spyro's Adventure/Level_027\n");
+    CHECK(ParseRunState("").open.empty() && ParseRunState("").done.empty());
+    CHECK(ParseRunState("open=Bash").open == "Bash");  // no line end at the end
+    CHECK(LevelKey("Giants", "Level_200") == "Giants/Level_200");
+  }
+
+  // Soul Gems by game, as on the discs, and what a first finish can bring.
+  CHECK(HasSoulGem("Spyro's Adventure", "Chop Chop"));
+  CHECK(!HasSoulGem("Spyro's Adventure", "Bash"));
+  for (const char* both : {"Bash", "Zap", "Drobot", "Boomer"}) CHECK(GemOrLevels("Spyro's Adventure", both));
+  CHECK(!GemOrLevels("Spyro's Adventure", "Chop Chop"));
+  CHECK(!GemOrLevels("Giants", "Bash"));  // no gem of his there, only levels
+  CHECK(HasSoulGem("Giants", "Jet-Vac"));
+  CHECK(!HasSoulGem("Giants", "Chop Chop"));  // Spyro's Adventure's, no gem in Giants
+  CHECK(HasSoulGem("Trap Team", "Snap Shot"));
+  CHECK(!HasSoulGem("Trap Team", "Barkley"));  // a Mini: no game has a gem for them
+  CHECK(!HasSoulGem("Trap Team", "Weeruptor"));
+  CHECK(HasSoulGem("Imaginators", "Kaos"));    // his gem is in the Lair of Kaos (#71)
+  CHECK(!HasSoulGem("Unknown game", "Bash"));
+  {
+    auto list = [](const std::vector<std::string>& v) {
+      std::string out;
+      for (const std::string& n : v) out = ListAdd(out, n);
+      return out;
+    };
+    const std::vector<std::string> ssa = RewardCandidates("Spyro's Adventure");
+    CHECK(ListHas(list(ssa), "Bash") && ListHas(list(ssa), "Zap") && ListHas(list(ssa), "Drobot") &&
+          ListHas(list(ssa), "Boomer"));
+    CHECK(!ListHas(list(ssa), "Chop Chop"));  // has a gem
+    CHECK(!ListHas(list(ssa), "Spyro"));      // a starter
+    CHECK(!ListHas(list(ssa), "Jet-Vac"));    // a later game's
+    const std::vector<std::string> giants = RewardCandidates("Giants");
+    CHECK(ListHas(list(giants), "Chop Chop") && ListHas(list(giants), "Bash") && ListHas(list(giants), "Spyro"));
+    CHECK(!ListHas(list(giants), "Cynder"));   // Giants' starter
+    CHECK(!ListHas(list(giants), "Jet-Vac"));  // its gem is in Giants
+    CHECK(!ListHas(list(giants), "Wash Buckler"));
+    const std::vector<std::string> tt = RewardCandidates("Trap Team");
+    CHECK(ListHas(list(tt), "Jet-Vac") && ListHas(list(tt), "Wash Buckler") && !ListHas(list(tt), "Food Fight"));
+    // The counts (2026-11-13, checked name by name): Spyro's Adventure's four without a gem; Giants
+    // the 32 of Spyro's Adventure less Cynder (a starter); Swap Force those 48 less Stealth Elf; Trap
+    // Team 80 and its 16 Minis (Core of Light #71, 2026-12-02: they started unlocked); SuperChargers
+    // with Trap Team's 36; Imaginators with SuperChargers' 10. No sidekick figures (companions before
+    // Trap Team), vehicles or the Nintendo-only Bowser and Donkey Kong; Weeruptor is no Eruptor.
+    CHECK(ssa.size() == 4);
+    CHECK(giants.size() == 31);
+    CHECK(RewardCandidates("Swap Force").size() == 47);
+    CHECK(tt.size() == 96);
+    CHECK(RewardCandidates("SuperChargers").size() == 132);
+    CHECK(RewardCandidates("Imaginators").size() == 142);
+    CHECK(!ListHas(list(RewardCandidates("Imaginators")), "Tomb Buggy"));
+    CHECK(!ListHas(list(RewardCandidates("Imaginators")), "Kaos"));  // has his gem
+    CHECK(ListHas(list(RewardCandidates("SuperChargers")), "Barkley"));
+    CHECK(ListHas(list(tt), "Eruptor") && ListHas(list(tt), "Weeruptor") && ListHas(list(tt), "Gill Runt"));
+    CHECK(!ListHas(list(giants), "Barkley") && !ListHas(list(ssa), "Gill Runt"));  // sidekicks there
+  }
+
+  // The figures the run locks: Minis and Kaos have a character now; a sidekick figure is a Mini's toy,
+  // locked with it only from Trap Team on.
+  {
+    auto find = [](std::string_view name) -> const SkylanderInfo* {
+      for (const SkylanderInfo& s : AllSkylanders()) {
+        if (s.name == name) return &s;
+      }
+      return nullptr;
+    };
+    const SkylanderInfo* kaos = find("Kaos");
+    const SkylanderInfo* mini = find("Barkley Mini");
+    const SkylanderInfo* sidekick = find("Barkley");
+    const SkylanderInfo* trap = find("Kaos Trap");
+    CHECK(kaos && IsRunCharacter(*kaos) && CharacterName(*kaos) == "Kaos");
+    CHECK(mini && IsRunCharacter(*mini) && CharacterName(*mini) == "Barkley");
+    CHECK(sidekick && !IsRunCharacter(*sidekick) && IsMiniSidekick(*sidekick));
+    CHECK(trap && !IsRunCharacter(*trap) && !IsMiniSidekick(*trap));
+    CHECK(!SidekicksAreMinis("Spyro's Adventure") && !SidekicksAreMinis("Spyro's Adventure;Giants") &&
+          !SidekicksAreMinis("Spyro's Adventure;Giants;Swap Force") && !SidekicksAreMinis(""));
+    CHECK(SidekicksAreMinis("Spyro's Adventure;Giants;Swap Force;Trap Team") && SidekicksAreMinis("Imaginators"));
+    CHECK(SidekicksAreMinis("Trap Team;Giants"));  // any of them, as the menu's companion kind
+    CHECK(IsMiniToy(*mini) && IsMiniToy(*sidekick) && !IsMiniToy(*kaos) && !IsMiniToy(*trap));
+    const auto* gnarly = find("Gnarly Barkley Mini");
+    CHECK(!gnarly || IsMiniToy(*gnarly));
+
+    // Imaginators' gem code names, also as old run files kept them.
+    CHECK(SenseiOfGemCode("WeedWhacker") == "Ambush");
+    CHECK(SenseiOfGemCode("weedwhacker") == "Ambush");
+    CHECK(SenseiOfGemCode("KaosSensei") == "Kaos");
+    CHECK(SenseiOfGemCode("Barrage") == "Flarewolf");
+    CHECK(SenseiOfGemCode("KingPen").empty());  // its own name
+    CHECK(SenseiOfGemCode("Ambush").empty());
+  }
+
+  // The reward: one of the candidates the run doesn't have yet, by the number drawn; none left: "".
+  {
+    const std::vector<std::string> gemless = {"Bash", "Chop Chop", "Eruptor"};
+    CHECK(PickReward(gemless, "", 0) == "Bash");
+    CHECK(PickReward(gemless, "", 1) == "Chop Chop");
+    CHECK(PickReward(gemless, "", 5) == "Eruptor");               // 5 % 3
+    CHECK(PickReward(gemless, "chopchop", 1) == "Eruptor");       // Chop Chop is open already
+    CHECK(PickReward(gemless, "Bash;Chop Chop;Eruptor", 7).empty());
+    CHECK(PickReward({}, "", 3).empty());
+    CHECK(PickReward({"Jet-Vac", "jetvac", "Pop Fizz"}, "", 1) == "Pop Fizz");  // one name, two spellings
+    // Every candidate comes once, whatever is drawn: three finishes open all three.
+    std::string open;
+    for (const uint32_t r : {2u, 2u, 2u}) open = ListAdd(open, PickReward(gemless, open, r));
+    CHECK(ListHas(open, "Bash") && ListHas(open, "Chop Chop") && ListHas(open, "Eruptor"));
+    CHECK(SplitList(open).size() == 3);
+  }
+
   // Teams per level and player.
   Teams teams;
   teams.Follow("Level_027");
@@ -71,12 +803,156 @@ int main() {
   CHECK(!teams.Refuses(7, "spyro", 1)); // a player number out of range never refuses
   teams.Follow("Level_027");            // the same level: the team stays
   CHECK(teams.Count(0) == 1);
+  // A limit set in the middle of a level: whoever was played there counts already and is never refused, a new one is.
+  Teams late;
+  late.Follow("Level_027");
+  for (const char* key : {"bash", "spyro"}) CHECK(!late.Refuses(0, key, 0) && late.Add(0, key));
+  for (const size_t limit : {1, 2}) {
+    CHECK(!late.Refuses(0, "bash", limit) && !late.Refuses(0, "spyro", limit) && late.Refuses(0, "zap", limit));
+  }
+  CHECK(!late.Refuses(0, "zap", 3));
   teams.Follow("Level_028");            // a new level: every team starts empty
   CHECK(teams.Count(0) == 0);
   CHECK(!teams.Refuses(0, "spyro", 1));
   teams.Follow("Level_Hub");            // the hub: nothing is refused or counted
   CHECK(!teams.Add(0, "bash"));
   CHECK(!teams.Refuses(0, "spyro", 1));
+
+  // Format then parse keeps the open and done lists.
+  {
+    const RunState before = {"Chop Chop;Bash", "Spyro's Adventure/Level_027;Giants/Level_200"};
+    const RunState after = ParseRunState(FormatRunState(before));
+    CHECK(after.open == before.open);
+    CHECK(after.done == before.done);
+  }
+
+  // Windows line ends are read like Unix ones.
+  {
+    const RunState s = ParseRunState("open=Bash\r\ndone=Giants/Level_200\r\n");
+    CHECK(s.open == "Bash");
+    CHECK(s.done == "Giants/Level_200");
+  }
+
+  // A done line before an open line is read fine.
+  {
+    const RunState s = ParseRunState("done=Giants/Level_200\nopen=Bash\n");
+    CHECK(s.open == "Bash");
+    CHECK(s.done == "Giants/Level_200");
+  }
+
+  // Unknown lines are ignored.
+  {
+    const RunState s = ParseRunState("version=2\nopen=Bash\nnoise\n");
+    CHECK(s.open == "Bash");
+    CHECK(s.done.empty());
+  }
+
+  // An empty open= line gives an empty list.
+  {
+    const RunState s = ParseRunState("open=\ndone=\n");
+    CHECK(s.open.empty());
+    CHECK(s.done.empty());
+  }
+
+  // Nobody left stays none, whatever the levels left.
+  {
+    CHECK(RewardCount(0, 0) == 0);
+    CHECK(RewardCount(0, 7) == 0);
+  }
+
+  // Fewer left than levels left still frees one (rounded up).
+  {
+    CHECK(RewardCount(2, 5) == 1);
+    CHECK(RewardCount(1, 100) == 1);
+  }
+
+  // Left equal to the levels left frees one per level.
+  {
+    CHECK(RewardCount(5, 5) == 1);
+    CHECK(RewardCount(16, 16) == 1);
+  }
+
+  // A large left over few levels rounds up.
+  {
+    CHECK(RewardCount(1000, 3) == 334);
+  }
+
+  // A game name with an apostrophe keys its levels as expected.
+  {
+    const std::string key = LevelKey("Spyro's Adventure", "Level_027");
+    CHECK(key == "Spyro's Adventure/Level_027");
+    CHECK(!FirstFinish("Spyro's Adventure", "Level_027", key));
+    CHECK(FirstFinish("Spyro's Adventure", "Level_028", key));
+  }
+
+  // The same level name in two games counts separately.
+  {
+    const std::string done = LevelKey("Spyro's Adventure", "Level_027");
+    CHECK(FirstFinish("Giants", "Level_027", done));
+    CHECK(LevelKey("Giants", "Level_027") != done);
+  }
+
+  // The same number skips the names already open and picks a later one.
+  {
+    const std::vector<std::string> names = {"Bash", "Chop Chop", "Eruptor"};
+    CHECK(PickReward(names, "", 1) == "Chop Chop");
+    CHECK(PickReward(names, "Bash", 1) == "Eruptor");
+    CHECK(PickReward(names, "Bash;Chop Chop", 1) == "Eruptor");
+  }
+
+  // An empty candidate list gives an empty name.
+  {
+    CHECK(PickReward({}, "", 0).empty());
+  }
+
+  // A game's starters join the run's list once the run was played there, without doubles, and stay free later.
+  {
+    const std::string after_ssa = WithStarters("Bash", "Spyro's Adventure");
+    CHECK(ListHas(after_ssa, "Bash"));
+    CHECK(ListHas(after_ssa, "Spyro"));
+    CHECK(ListHas(after_ssa, "Gill Grunt"));
+    CHECK(ListHas(after_ssa, "Trigger Happy"));
+    CHECK(SplitList(after_ssa).size() == 4);
+    CHECK(WithStarters(after_ssa, "Spyro's Adventure") == after_ssa);  // nothing twice
+    CHECK(ListHas(after_ssa, "Spyro") && !IsStarter("Giants", "Spyro"));  // free in Giants through the list
+    CHECK(WithStarters("Bash", "") == "Bash");  // no game known: as it is
+  }
+
+  // Imaginators' creation crystals (Core of Light #71): free once a Sensei of their class is; empty crystals and
+  // classes without known Senseis always.
+  {
+    const std::unordered_set<std::string> open = {NameKey("King Pen"), NameKey("Golden Queen")};
+    const std::vector<std::string> with_starter = {"Ambush", "King Pen", "Chopscotch"};
+    const std::vector<std::string> without = {"Ambush", "Chopscotch"};
+    CHECK(!CrystalLocked(true, with_starter, open));  // a starter teaches the class
+    CHECK(CrystalLocked(true, without, open));        // nobody of the class free yet
+    CHECK(!CrystalLocked(false, without, open));      // an empty crystal
+    CHECK(!CrystalLocked(true, {}, open));            // the class's Senseis not known (game files not read)
+    std::unordered_set<std::string> later = open;
+    later.insert(NameKey("Ambush"));  // Ambush's Soul Gem found
+    CHECK(!CrystalLocked(true, without, later));
+  }
+
+  // An unreleased figure is judged by its released twin in a run (run_rules RunFigure, Core of Light
+  // #71, 2026-12-06: VVind-Up gave Wind-Up before his Soul Gem). The data that rests on: the twin is
+  // a run character with the name the figure plays as; one without a twin stays free.
+  {
+    auto find = [](std::string_view name) -> const SkylanderInfo* {
+      for (const SkylanderInfo& s : AllSkylanders()) {
+        if (s.name == name) return &s;
+      }
+      return nullptr;
+    };
+    const SkylanderInfo* vvind = find("VVind-Up");
+    CHECK(vvind && IsPlayableUnreleased(*vvind) && !IsRunCharacter(*vvind));
+    const SkylanderInfo* twin = vvind ? ReleasedTwin(*vvind) : nullptr;
+    CHECK(twin && twin->id == vvind->id && IsRunCharacter(*twin) && CharacterName(*twin) == "Wind-Up");
+    const SkylanderInfo* minion = find("Debug Minion");
+    CHECK(minion && IsPlayableUnreleased(*minion) && ReleasedTwin(*minion) == nullptr);
+    const SkylanderInfo* food = find("Instant Food Fight");
+    const SkylanderInfo* food_twin = food ? ReleasedTwin(*food) : nullptr;
+    CHECK(food_twin && IsRunCharacter(*food_twin) && CharacterName(*food_twin) == "Food Fight");
+  }
 
   return Finish("run_logic");
 }

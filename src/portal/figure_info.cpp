@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <string>
+#include <vector>
 
 namespace skylanders::portal {
 namespace {
@@ -30,7 +31,7 @@ struct CharacterElement {
 // Turbo Charge Donkey Kong Life); their vehicles have elements of their own, unlike every other
 // SuperChargers pair: the Clown Cruiser Air, the Barrel Blaster Tech (CoL #56, a player's note,
 // matching DarkSpyro's SuperChargers lists). Kaos (Imaginators) has an
-// element of his own the menu doesn't list.
+// element of his own, kKaos (since 2026-12-02; the Kaos traps by TrapElement).
 constexpr CharacterElement kCharacters[] = {
     // Spyro's Adventure
     {"Spyro", Element::kMagic},           {"Voodood", Element::kMagic},
@@ -143,6 +144,9 @@ constexpr CharacterElement kCharacters[] = {
     {"Golden Queen", Element::kEarth},    {"Grave Clobber", Element::kWater},
     {"Hood Sickle", Element::kDark},      {"Pain-Yatta", Element::kMagic},
     {"Tae Kwon Crow", Element::kFire},    {"Wolfgang", Element::kUndead},
+    // Kaos, of his own Kaos element (a character so the Soul Gem run has a name for him: Core of
+    // Light #71, 2026-12-02, he started unlocked; his gem is in the Lair of Kaos).
+    {"Kaos", Element::kKaos},
 };
 
 // Imaginators' creation crystals by toy id: their names ("Cy", "Legendary Life Knight") don't
@@ -156,6 +160,7 @@ constexpr CrystalElement kCrystals[] = {
     {680, Element::kMagic}, {681, Element::kWater}, {682, Element::kAir},  {683, Element::kUndead},
     {684, Element::kTech},  {685, Element::kFire},  {686, Element::kEarth}, {687, Element::kLife},
     {688, Element::kDark},  {689, Element::kLight},
+    {661, Element::kEarth},  // "Earth Quickshot Bebop", a player's own 3D-printed figure; no real crystal has this id
 };
 
 // Lower-case letters and digits only, so "Eye-Brawl" and "Eye Brawl" compare equal.
@@ -171,25 +176,39 @@ std::string Normalize(std::string_view s) {
 }
 
 // Traps are left out: their names say an element and a shape ("Fire Torch"), which would match
-// characters ("Torch").
+// characters ("Torch"). Imaginators' creation crystals too: "Magic Bazooker" has "Zook" in it and a crystal by
+// "echoseeker" has "Echo", so both lay among the Skylanders as versions of those two.
 bool IsCharacterCategory(std::string_view category) {
-  return category != "Items" && category != "Traps" && category != "Unreleased";
+  return category != "Items" && category != "Traps" && category != "Unreleased" && category != "Creation Crystals";
 }
 
 // The character entry whose name the figure's name contains; the longest match wins, so a variant
 // name that happens to contain a shorter name as well still maps to its own character.
 const CharacterElement* FindCharacter(const SkylanderInfo& sky) {
+  // An unreleased figure is the character of the released one with its id (Instant Food Fight is
+  // Food Fight, the game goes by the id), so it gets that character's name and element everywhere
+  // (Core of Light #194); one without a released twin (Debug Minion) has none.
+  if (sky.category == "Unreleased") {
+    const SkylanderInfo* twin = ReleasedTwin(sky);
+    return twin ? FindCharacter(*twin) : nullptr;
+  }
   if (!IsCharacterCategory(sky.category)) {
     return nullptr;
   }
+  // The characters' names as Normalize gives them, once: a pass over the catalog asks for all of its figures.
+  static const std::vector<std::string> bases = [] {
+    std::vector<std::string> out;
+    for (const CharacterElement& character : kCharacters) out.push_back(Normalize(character.name));
+    return out;
+  }();
   const std::string name = Normalize(sky.name);
   size_t best_length = 0;
   const CharacterElement* best = nullptr;
-  for (const CharacterElement& character : kCharacters) {
-    const std::string base = Normalize(character.name);
+  for (size_t i = 0; i < bases.size(); ++i) {
+    const std::string& base = bases[i];
     if (base.size() > best_length && name.find(base) != std::string::npos) {
       best_length = base.size();
-      best = &character;
+      best = &kCharacters[i];
     }
   }
   return best;
@@ -198,11 +217,12 @@ const CharacterElement* FindCharacter(const SkylanderInfo& sky) {
 }  // namespace
 
 Element FigureElement(const SkylanderInfo& sky) {
-  if (sky.category == "Creation Crystals") {
+  // The unreleased crystals too ("Corrupted Air Acorn 1"): they lay among the magic items in the element grid.
+  if (sky.category == "Creation Crystals" || sky.category == "Unreleased") {
     for (const CrystalElement& crystal : kCrystals) {
       if (crystal.id == sky.id) return crystal.element;
     }
-    return Element::kNone;
+    if (sky.category == "Creation Crystals") return Element::kNone;
   }
   const CharacterElement* character = FindCharacter(sky);
   return character ? character->element : Element::kNone;
@@ -221,7 +241,8 @@ Element TrapElement(const SkylanderInfo& sky) {
     case 217: return Element::kLife;
     case 218: return Element::kDark;
     case 219: return Element::kLight;
-    default: return Element::kNone;  // 220: the Kaos traps
+    case 220: return Element::kKaos;  // the Kaos traps
+    default: return Element::kNone;
   }
 }
 
@@ -258,6 +279,31 @@ std::string VersionBadge(const SkylanderInfo& sky) {
 
 
 
+ToyKind ToyKindOf(const SkylanderInfo& sky) {
+  if (GetSwapperHalf(sky) != SwapperHalf::kNone) return ToyKind::kSwapper;
+  // A variant's category says only that; a figure with the same id has the kind's.
+  for (const SkylanderInfo& other : AllSkylanders()) {
+    if (other.id != sky.id) continue;
+    if (other.category == "Giants") return ToyKind::kGiant;
+    if (other.category == "Trap Masters") return ToyKind::kTrapMaster;
+    if (other.category == "SuperChargers") return ToyKind::kSuperCharger;
+    if (other.category == "Senseis" || other.category == "Villain Senseis") return ToyKind::kSensei;
+  }
+  return ToyKind::kNone;
+}
+
+const BattleClass* FindBattleClass(uint8_t number) {
+  return number >= 1 && number <= kBattleClasses.size() ? &kBattleClasses[number - 1] : nullptr;
+}
+
+const BattleClass* SenseiBattleClass(uint16_t id) {
+  // The class numbers of the toys 601 to 631; 627 is Kaos (class 11).
+  static constexpr uint8_t kClassOf[] = {5, 6, 6, 4, 7, 9, 5, 9, 1, 3, 9, 4, 7, 2, 6, 7,
+                                         4, 2, 8, 10, 10, 8, 5, 1, 2, 8, 0, 1, 3, 5, 7};
+  if (id < 601 || id >= 601 + std::size(kClassOf)) return nullptr;
+  return FindBattleClass(kClassOf[id - 601]);
+}
+
 std::string_view ElementName(Element element) {
   switch (element) {
     case Element::kMagic:
@@ -280,6 +326,8 @@ std::string_view ElementName(Element element) {
       return "Light";
     case Element::kDark:
       return "Dark";
+    case Element::kKaos:
+      return "Kaos";
     case Element::kNone:
       break;
   }
@@ -341,6 +389,15 @@ std::string DisplayName(std::string_view catalog_name) {
     out.replace(pos, 3, "'");
   }
   return out;
+}
+
+std::string ChestCardName(std::string name) {
+  constexpr std::string_view kNumbered = "Chest 1";
+  const size_t at = name.find(kNumbered);
+  if (at == std::string::npos) return name;
+  const size_t end = at + kNumbered.size();
+  if (end == name.size() || name[end] == ' ') name.erase(end - 2, 2);
+  return name;
 }
 
 }  // namespace skylanders::portal

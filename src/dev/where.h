@@ -23,6 +23,10 @@ std::string PlaceText();
 // The level of the last report ("Level_014"), or empty before the first. Any thread.
 std::string CurrentLevel();
 
+// Whether the last report had player 1 in a level (not the title, its menus or a load). Any thread, cheap (the
+// co-op guest's pad stays mute without it: portal_menu_input.cpp).
+bool HasPlayer();
+
 // Logs the "Where:" line now, with the reason ("crash", "problem note"); nothing before the first
 // report.
 void LogPlace(const char* why);
@@ -34,6 +38,11 @@ void LogPlace(const char* why);
 // opened it (through portal_rex/file_watch.h, which shares that observer). Set it once, before the
 // game runs.
 void WatchLevelArchives(std::string (*name_of)(std::string_view path));
+
+// The same for a level archive the game opens inside another archive, which no file open names (Imaginators' title
+// update keeps Level_515 and Level_516 in update.pak, 2026-12-15): the game's own path for it, from a hook where the
+// game builds that path; WatchLevelArchives' `name_of` decides as for a file. Any thread.
+void NoteArchiveOpened(std::string_view path);
 
 // The level of the last level archive the game opened ("" before the first), for ReportPlace.
 std::string ArchiveLevel();

@@ -60,13 +60,13 @@ struct Setting {
   // keyboard's player with the keyboard off; a colleague's wish, 2026-10-23). Empty: always.
   std::string enabled_by;
   // A bool cvar this row needs on to be listed at all (the cheats behind show_cheats, the owner's
-  // wish 2026-11-03); checked each time the menu opens. Empty: always listed.
+  // wish 2026-11-03); the row comes and goes as soon as it changes. Empty: always listed.
   std::string shown_by;
   // The cvar holds keyboard keys in the SDK's names ("Semicolon,Space"): A (or a click) waits for
   // the next key pressed, which becomes the value; Esc gives up, Delete puts the default back.
   bool key_bind = false;
   // With an action: it runs with the menu left open, and what it changes is saved with Y like the
-  // other rows (F4 > Tastatur's "put every key back").
+  // other rows (F4 > Keyboard's "Reset all keys").
   bool keep_open = false;
   // Started from Core of Light: a start-up setting the launcher changes, shown greyed with a note
   // saying so (the portal mode, Core of Light #58).
@@ -99,16 +99,22 @@ void SetControllerPicture(ControllerPicture picture);
 void RegisterSettingsMenu(rex::ui::ImGuiDrawer* drawer, rex::ui::WindowedAppContext* app_context,
                           std::vector<SettingsPage> pages, std::filesystem::path config_path);
 
+// Closes the game's window as its X (or Alt+F4) does: the app shuts down as usual. Any thread.
+void CloseGameWindow();
+
 // Closes the menu; call from ReXApp::OnShutdown.
 void ShutdownSettingsMenu();
 
-// The rows every game's Game page ends with, so a controller alone can leave the game (it can't
+// Called last on every game's Game page: volume and sound output at its end, and at its top the rows
+// F4 is mostly opened for, so a controller alone can leave the game (it can't
 // press Alt+F4 or click the window's X): "Spiel beenden" closes the game as its window's X does
 // (saves closed as usual; a launcher that started it comes back), "Neu starten" starts it again
 // with the same command line, for the settings that apply only from the next start. Both ask
 // first. Neu starten is left out when the launcher started the game: it sets those settings on
 // the game's card before starting, and it waits for this process.
 void AddQuitSettings(SettingsPage& page);
+// The end of every game's Frame rate page: the frame rate in the corner, and its lowest, average and highest under it.
+void AddFrameRateDisplay(SettingsPage& page);
 
 // A game that "Neu starten" started waits here until the old one has ended (its saves and figure
 // files closed), at most 20 s. Called by InstallPortal (portal_rex.h), early in OnPostSetup.

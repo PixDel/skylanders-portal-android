@@ -11,9 +11,15 @@
 //   tap <button>             press for 120 ms
 //   hold <button> <ms>
 //   stick <x> <y> <ms>       left stick, x and y in -1..1
+//   rstick <x> <y> <ms>      right stick, the same (the camera, and what the game turns with it);
+//                            y up = +1 as XInput has it, before the game's own invert setting. Sticks
+//                            reach the state reads only (no thumb keystrokes), a later line for the
+//                            same stick wins while both run, and --input_record keeps the left stick only
 //   pad <buttons|-> <x> <y> <ms>
 //                            buttons (joined with '+', lt/rt for the triggers, '-' for none) and
 //                            the left stick together for that long: what --input_record writes
+//   also <command>           a tap, hold, stick, rstick or pad line that doesn't hold up the timeline: the next
+//                            line starts with it (also hold lb 3000; rstick 0 1 1000)
 //   log <text>               writes a log line, to find a point of the timeline in the log
 //   fps <seconds>            measures the guest frame rate over that time and logs it, with the
 //                            longest time between two frames and how many took over 50 ms
@@ -43,7 +49,12 @@
 //   stacks [<samples>]       logs where every thread is (call chains named by guest function),
 //                            3 samples 250 ms apart by default: finds where the game hangs
 //   renderdoc [n]            captures the next n guest frames with an attached RenderDoc
-//   player <n>               the scripted controller plays as player n (1-4) from now on
+//   player <n>               the scripted controller `as` points at (controller 1 without one) plays as
+//                            player n (1-4) from now on; 0: "Not playing", as on the players page
+//   as <n>                   the tap/hold/pad/stick/rstick lines after it go to scripted controller n (1-4):
+//                            each one the script presses with is its own device; 2-4 play as players 2-4
+//                            from the start. Live lines reach only the controllers the script itself
+//                            uses; `as` holds across live batches
 //   key <name>               presses a key for the app's key binds (F4, F6, F9; names as in the
 //                            bind_* settings), e.g. to open an overlay
 //   place <slot> <file>      puts a figure file straight onto the emulated portal's slot (0-15),
@@ -64,9 +75,15 @@
 //                            waitfor level:<level> <seconds> until dev/where.h reports that level
 //                            holds, at most that long; the rest of the timeline moves up by the
 //                            time not needed, so what follows starts at the event, not the clock
-//   quit                     ends the game
+//   quit                     ends the program at once, as a crash would: nothing is finished or saved
+//   close                    closes the game's window as the player does (portal_rex/closing.cpp)
+//   unplug / plug            pulls the controller of `as` out and plugs it in again, as another device of the same player
+//   mouse <x> <y> [click]    the menus' mouse, 0 to 1 across the window, e.g. mouse 0.2 0.45 click
 //   <name> [<args>]          a command the game registered (RegisterScriptCommand), e.g. a
 //                            developer build's level loading; the timeline waits while it runs
+// INPUT_SCRIPT_REAL_PADS=1 in the environment: the scripted controllers count as real ones, in connection order
+// (players 1 and 2 are controllers 1 and 2, nothing is set for them), for what only real ones go through
+// (portal/twin_pads.h). With `also`, two can press together: as 1; also tap a; as 2; tap a
 // Buttons: a b x y start back guide up down left right lb rb ls rs lt rt, or several pressed
 // together joined with + (tap back+y)
 

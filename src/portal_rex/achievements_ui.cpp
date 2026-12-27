@@ -28,20 +28,29 @@
 #include <rex/ui/overlay/achievement_notification.h>
 #include <rex/ui/windowed_app_context.h>
 
+#include "portal/soul_gem_view.h"
 #include "portal_rex/menu_draw.h"
+#include "portal_rex/portal_look.h"
 #include "portal_rex/portal_menu_input.h"
+#include "portal_rex/run_rules.h"
+#include "portal_rex/soul_gems.h"
+#include "portal_rex/title_icon.h"
 #include "portal_rex/utf8_path.h"
 
 // The owner's wish (2026-11-03): the cheats can be hidden completely. Off, every CheatSetting row
 // leaves the Extras page and is switched off (ShowCheatsSetting, SwitchCheatsOffIfHidden).
 REXCVAR_DEFINE_BOOL(show_cheats, true, "Extras",
                     "List the cheats on the Extras page; off also switches them all off");
-// Read by the games' own hooks where a Skylander earns gold or XP (CheatGoldMultiplier and
-// CheatXpMultiplier); only the games that have such a hook list the rows.
+REXCVAR_DEFINE_BOOL(cheats_pause_achievements, true, "Extras",
+                    "While a cheat is on, achievements don't unlock; off lets them unlock with cheats on too");
+// Read by the games' own hooks where a Skylander earns gold, XP or Gearbits (CheatGoldMultiplier,
+// CheatXpMultiplier, CheatGearbitMultiplier); only the games that have such a hook list the rows.
 REXCVAR_DEFINE_INT32(cheat_gold_multiplier, 1, "Extras",
                      "Gold your Skylanders pick up is multiplied by this (1 = as the game gives it)");
 REXCVAR_DEFINE_INT32(cheat_xp_multiplier, 1, "Extras",
                      "XP your Skylanders pick up is multiplied by this (1 = as the game gives it)");
+REXCVAR_DEFINE_INT32(cheat_gearbit_multiplier, 1, "Extras",
+                     "Gearbits you pick up are multiplied by this (1 = as the game gives them), not in a run");
 
 namespace skylanders {
 namespace {
@@ -170,6 +179,7 @@ class AchievementToast final : public rex::ui::AchievementNotificationDialog {
 
 struct Edges {
   bool up = false, down = false, page_up = false, page_down = false, close = false;
+  bool switch_page = false;  // Y: the achievements or the Soul Gems
 };
 
 // Edges and key repeat for one controller.
@@ -199,6 +209,7 @@ class PadEdges {
     e.down = repeat(down, down_, down_next_);
     e.page_up = pressed(rex::input::X_INPUT_GAMEPAD_LEFT_SHOULDER);
     e.page_down = pressed(rex::input::X_INPUT_GAMEPAD_RIGHT_SHOULDER);
+    e.switch_page = pressed(rex::input::X_INPUT_GAMEPAD_Y);
     e.close = pressed(rex::input::X_INPUT_GAMEPAD_B) || pressed(rex::input::X_INPUT_GAMEPAD_BACK) ||
               pressed(rex::input::X_INPUT_GAMEPAD_START);
     prev_ = buttons;
@@ -234,6 +245,24 @@ std::string UnlockDate(uint64_t filetime) {
   return text;
 }
 
+// The Soul Gem page (Core of Light #214: "are they viewable in game?"): the page and the save last shown, kept for
+// the next opening in this session. UI thread.
+bool g_show_gems = false;
+std::string g_gem_slot_label;
+
+// `text` cut with "..." to fit `width`.
+std::string FitText(ImFont* font, float size, const std::string& text, float width) {
+  if (TextSize(font, size, text).x <= width) return text;
+  std::string out = text;
+  while (!out.empty()) {
+    // One whole UTF-8 character: its continuation bytes, then its lead byte.
+    while (!out.empty() && (static_cast<unsigned char>(out.back()) & 0xC0) == 0x80) out.pop_back();
+    if (!out.empty()) out.pop_back();
+    if (TextSize(font, size, out + "...").x <= width) return out + "...";
+  }
+  return out;
+}
+
 class AchievementsMenu final : public rex::ui::ImGuiDialog {
  public:
   AchievementsMenu(rex::ui::ImGuiDrawer* drawer, rex::ui::ImmediateDrawer* immediate_drawer,
@@ -249,9 +278,26 @@ class AchievementsMenu final : public rex::ui::ImGuiDialog {
       if (x.unlocked != y.unlocked) return x.unlocked;
       return x.unlocked && x.time > y.time;
     });
+    // The Soul Gems as the game's saves hold them (soul_gems.h CacheSoulGems; nothing in a game without the cache).
+    if (const std::optional<portal::SoulGemCache> cache = CurrentSoulGems(); cache && !cache->all.empty()) {
+      gems_ = portal::BuildSoulGemView(*cache);
+      // The save shown last, else the one with the most finds.
+      for (size_t i = 0; i < gems_->slots.size(); ++i) {
+        if (gems_->slots[i].label == g_gem_slot_label) {
+          gem_slot_ = i;
+          break;
+        }
+        if (gems_->slots[i].count > gems_->slots[gem_slot_].count) gem_slot_ = i;
+      }
+      // Kept from now on, also when the player never switches (code review 2026-12-08: else a save with more finds
+      // later took its place at the next opening).
+      if (!gems_->slots.empty()) g_gem_slot_label = gems_->slots[gem_slot_].label;
+      show_gems_ = g_show_gems;
+    }
     menu_input::SetMenuOpen(true);
     menu_input::SetMenuCloser([this] { Close(); });
-    REXLOG_INFO("Achievements: list opened ({} of {} unlocked)", Unlocked(), rows_.size());
+    REXLOG_INFO("Achievements: list opened ({} of {} unlocked{})", Unlocked(), rows_.size(),
+                gems_ ? ", Soul Gems page" : "");
   }
 
   ~AchievementsMenu() override {
@@ -285,32 +331,49 @@ class AchievementsMenu final : public rex::ui::ImGuiDialog {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const int first_vertex = dl->VtxBuffer.Size;
     const float W = io.DisplaySize.x, H = io.DisplaySize.y;
-    dl->AddRectFilled({0, 0}, {W, H}, Rgba(6, 10, 30, 120));
-    const float pw = std::min(W * 0.84f, S(1400));
-    const ImVec2 p0{(W - pw) / 2, H * 0.08f}, p1{(W + pw) / 2, H * 0.92f};
-    DrawPanel(dl, p0, p1);
-    OutlinedLabel(dl, TitleFont(), S(46), {p0.x + S(38), p0.y + S(20)}, kGold,
-                  Tr("ACHIEVEMENTS", "ERFOLGE"), S(2.5f));
+    const char* title = show_gems_ ? Tr("Soul Gems", "Seelensteine") : Tr("Achievements", "Erfolge");
+    const MenuPage page = DrawMenuPage(dl, W, H, title, S(1500));
     // The totals at the top right.
-    unsigned score = 0, total = 0;
-    for (const Row& r : rows_) {
-      total += r.info.gamerscore;
-      if (r.unlocked) score += r.info.gamerscore;
+    char summary[160];
+    if (show_gems_) {
+      GemSummary(summary, sizeof(summary));
+    } else {
+      unsigned score = 0, total = 0;
+      for (const Row& r : rows_) {
+        total += r.info.gamerscore;
+        if (r.unlocked) score += r.info.gamerscore;
+      }
+      std::snprintf(summary, sizeof(summary), Tr("%zu of %zu  -  %uG of %uG", "%zu von %zu  -  %uG von %uG"),
+                    Unlocked(), rows_.size(), score, total);
     }
-    char summary[96];
-    std::snprintf(summary, sizeof(summary), Tr("%zu of %zu  -  %uG of %uG", "%zu von %zu  -  %uG von %uG"),
-                  Unlocked(), rows_.size(), score, total);
     const ImVec2 ss = TextSize(BoldFont(), S(24), summary);
-    Label(dl, BoldFont(), S(24), {p1.x - S(38) - ss.x, p0.y + S(34)}, kWhite, summary);
+    OutlinedLabel(dl, BoldFont(), S(24), {page.b.x - ss.x, NewLook() ? CapCentredY(S(68) + S(29) * 0.85f, S(24)) : page.a.y - S(66)},
+                  kWhite, summary, S(1.5f));
 
-    const ImVec2 l0{p0.x + S(38), p0.y + S(100)}, l1{p1.x - S(38), p1.y - S(86)};
-    DrawList(dl, l0, l1);
-    float x = p0.x + S(38);
-    const float y = p1.y - S(54);
-    x += Hint(dl, {x, y}, Tr("Up / Down", "Hoch / Runter"), kHintGrey,
-              Tr("Scroll", "Bl\xC3\xA4ttern"), false);
-    x += Hint(dl, {x, y}, "LB / RB", kHintGrey, Tr("Page", "Seite"), false, "PgUp / PgDn");
-    Hint(dl, {x, y}, "B", kBackRed, Tr("Close", "Schlie\xC3\x9F" "en"), true, "Esc");
+    const ImVec2 l0 = page.a, l1 = page.b;
+    page_classic_ = page.classic;
+    if (show_gems_) {
+      DrawGems(dl, l0, l1);
+    } else {
+      DrawList(dl, l0, l1);
+    }
+    float x = page.hints.x;
+    const float y = page.hints.y;
+    const int first_hint = dl->VtxBuffer.Size;
+    if (!show_gems_ || gem_max_scroll_ > 0) {
+      x += Hint(dl, {x, y}, Tr("Up / Down", "Hoch / Runter"), kHintGrey, Tr("Scroll", "Bl\xC3\xA4ttern"), false);
+    }
+    if (!show_gems_) {
+      x += Hint(dl, {x, y}, "LB / RB", kHintGrey, Tr("Page", "Seite"), false, "PgUp / PgDn");
+    } else if (gems_->slots.size() > 1) {
+      x += Hint(dl, {x, y}, "LB / RB", kHintGrey, Tr("Save", "Spielstand"), false, "PgUp / PgDn");
+    }
+    if (gems_) {
+      x += Hint(dl, {x, y}, "Y", kYellow, show_gems_ ? Tr("Achievements", "Erfolge") : Tr("Soul Gems", "Seelensteine"),
+                true, "P");
+    }
+    x += Hint(dl, {x, y}, "B", kBackRed, Tr("Close", "Schlie\xC3\x9F" "en"), true, "Esc");
+    CentreHints(dl, page, first_hint, x);
     FadeVertices(dl, first_vertex, std::chrono::duration<float>(Clock::now() - open_time_).count() / 0.15f);
     ImGui::End();
   }
@@ -330,18 +393,19 @@ class AchievementsMenu final : public rex::ui::ImGuiDialog {
     Edges e;
     bool released = true;
     for (const menu_input::ConnectedDevice& device : menu_input::ConnectedDevices()) {
-      if (!device.pollable) continue;
+      if (!device.pollable || device.guest) continue;  // the co-op guest steers none of the host's screens
       const auto pad = menu_input::ReadPad(device.id);
       if (!pad) continue;
       released = released && PadEdges::Released(*pad);
       const Edges r = pads_[uint64_t(device.id)].Read(*pad);
       if (waiting_for_release_) continue;
-      if (r.up || r.down || r.page_up || r.page_down || r.close) UseKeyboardHints(device.keyboard);
+      if (r.up || r.down || r.page_up || r.page_down || r.close || r.switch_page) UseKeyboardHints(device.keyboard);
       e.up |= r.up;
       e.down |= r.down;
       e.page_up |= r.page_up;
       e.page_down |= r.page_down;
       e.close |= r.close;
+      e.switch_page |= r.switch_page;
     }
     if (waiting_for_release_) {
       if (released) waiting_for_release_ = false;
@@ -353,9 +417,28 @@ class AchievementsMenu final : public rex::ui::ImGuiDialog {
     e.page_down |= ImGui::IsKeyPressed(ImGuiKey_PageDown, true);
     e.close |= ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
                ImGui::IsKeyPressed(ImGuiKey_Enter, false);
+    // The keyboard emulation's Y (P) and Tab; the emulation itself can't be polled here (ReadPad).
+    e.switch_page |= ImGui::IsKeyPressed(ImGuiKey_P, false) || ImGui::IsKeyPressed(ImGuiKey_Tab, false);
     const float wheel = ImGui::GetIO().MouseWheel;
     if (wheel > 0) e.up = true;
     if (wheel < 0) e.down = true;
+    if (e.switch_page && gems_) {
+      show_gems_ = g_show_gems = !show_gems_;
+      REXLOG_INFO("Achievements: {} shown", show_gems_ ? "Soul Gems" : "achievements");
+    }
+    if (show_gems_) {
+      const size_t saves = gems_->slots.size();
+      if (saves > 1 && (e.page_up || e.page_down)) {
+        gem_slot_ = (gem_slot_ + (e.page_up ? saves - 1 : 1)) % saves;
+        g_gem_slot_label = gems_->slots[gem_slot_].label;
+        gem_scroll_ = 0;
+      }
+      if (e.up) --gem_scroll_;
+      if (e.down) ++gem_scroll_;
+      gem_scroll_ = std::clamp(gem_scroll_, 0, gem_max_scroll_);
+      if (e.close) Close();
+      return;
+    }
     if (rows_.empty()) {
       if (e.close) Close();
       return;
@@ -366,6 +449,92 @@ class AchievementsMenu final : public rex::ui::ImGuiDialog {
     if (e.page_up) focus_ = std::max(0, focus_ - visible_);
     if (e.page_down) focus_ = std::min(n - 1, focus_ + visible_);
     if (e.close) Close();
+  }
+
+  // "Save 4  -  12 of 28": the save shown and its count, the game's own (a level's "one of two" counts once).
+  void GemSummary(char* out, size_t size) const {
+    if (gems_->slots.empty()) {
+      std::snprintf(out, size, Tr("%zu Soul Gems", "%zu Seelensteine"), gems_->all.size());
+      return;
+    }
+    const portal::SoulGemViewSlot& slot = gems_->slots[gem_slot_];
+    const std::string name = slot.shared   ? Tr("All saves", "Alle Spielst\xC3\xA4nde")
+                             : slot.number ? std::string(Tr("Save ", "Spielstand ")) + std::to_string(slot.number)
+                                           : slot.label;
+    std::snprintf(out, size, Tr("%s  -  %d of %zu", "%s  -  %d von %zu"), name.c_str(), slot.count,
+                  gems_->all.size());
+  }
+
+  // The game's Soul Gem Skylanders as round pictures, the shown save's finds bright with a gold ring, "one of two" (a
+  // Spyro's Adventure level with two gems, one found: the save can't say which) half bright with a blue ring; as
+  // Core of Light's overview draws them. As large as lets the whole list (28 to 41) fit, down to 60 %, then it scrolls.
+  void DrawGems(ImDrawList* dl, ImVec2 a, ImVec2 b) {
+    if (gems_->slots.empty()) {
+      gem_max_scroll_ = 0;
+      Label(dl, BoldFont(), S(24), a, kDim,
+            Tr("No save yet: the Soul Gems show up once the game has one.",
+               "Noch kein Spielstand: Die Seelensteine erscheinen, sobald das Spiel einen hat."));
+      return;
+    }
+    const portal::SoulGemViewSlot& slot = gems_->slots[gem_slot_];
+    // The share found, a gold bar across the top.
+    const float done = std::min(1.0f, float(slot.count) / float(gems_->all.size()));
+    dl->AddRectFilled({a.x, a.y}, {b.x, a.y + S(10)}, Rgba(40, 50, 100), S(5));
+    if (done > 0) dl->AddRectFilled({a.x, a.y}, {a.x + (b.x - a.x) * done, a.y + S(10)}, kGold, S(5));
+    const int n = int(gems_->all.size());
+    const float top = a.y + S(30), width = b.x - a.x;
+    float k = 1.0f;
+    for (; k > 0.6f; k -= 0.05f) {
+      const int cols = std::max(1, int(width / S(150 * k)));
+      if (float((n + cols - 1) / cols) * S(150 * k) <= b.y - top) break;
+    }
+    const float cell_w = S(150 * k), cell_h = S(150 * k), icon = S(96 * k);
+    const float name_size = S(18 * std::max(0.8f, k));  // the names stay readable
+    const int columns = std::max(1, int(width / cell_w));
+    const int rows = (n + columns - 1) / columns;
+    const int rows_visible = std::max(1, int((b.y - top) / cell_h));
+    gem_max_scroll_ = std::max(0, rows - rows_visible);
+    gem_scroll_ = std::clamp(gem_scroll_, 0, gem_max_scroll_);
+    const float left = a.x + (width - float(columns) * cell_w) * 0.5f;
+    for (int i = gem_scroll_ * columns; i < n && i < (gem_scroll_ + rows_visible) * columns; ++i) {
+      const portal::SoulGemSkylander& sky = gems_->all[size_t(i)];
+      const int state = size_t(i) < slot.found.size() ? slot.found[size_t(i)] : 0;
+      const float x = left + float(i % columns) * cell_w;
+      const float y = top + float(i / columns - gem_scroll_) * cell_h;
+      const ImVec2 c{x + cell_w * 0.5f, y + S(6 * k) + icon * 0.5f};
+      const float r = icon * 0.5f;
+      dl->AddCircleFilled(c, r, Rgba(18, 18, 26), 48);
+      const ImU32 tint = state == 1 ? kWhite : state == 2 ? Rgba(255, 255, 255, 150) : Rgba(255, 255, 255, 55);
+      const ImTextureID picture = sky.has_toy ? FigurePictureTexture(sky.toy, sky.variant) : ImTextureID{};
+      if (picture) {
+        dl->AddImageRounded(picture, {c.x - r, c.y - r}, {c.x + r, c.y + r}, {0, 0}, {1, 1}, tint, r);
+      } else if (!sky.name.empty()) {
+        // No picture: Imaginators' Creation Crystal classes ("Sorcerer"), or one not made yet. Its first letter.
+        size_t lead = 1;
+        while (lead < sky.name.size() && (static_cast<unsigned char>(sky.name[lead]) & 0xC0) == 0x80) ++lead;
+        const std::string letter = sky.name.substr(0, lead);
+        const ImVec2 ls = TextSize(TitleFont(), r, letter);
+        Label(dl, TitleFont(), r, {c.x - ls.x * 0.5f, c.y - ls.y * 0.5f}, tint, letter);
+      }
+      if (state == 1) dl->AddCircle(c, r, kGold, 48, S(3));
+      if (state == 2) dl->AddCircle(c, r, Rgba(90, 150, 230), 48, S(3));
+      const ImU32 col = state == 1 ? kWhite : state == 2 ? Rgba(170, 200, 240) : Rgba(130, 140, 175);
+      const std::string name = FitText(BoldFont(), name_size, sky.name, cell_w - S(8));
+      const float name_y = c.y + r + S(6 * k);
+      Label(dl, BoldFont(), name_size, {x + (cell_w - TextSize(BoldFont(), name_size, name).x) * 0.5f, name_y}, col,
+            name);
+      if (state == 2) {
+        const char* maybe = Tr("one of two", "einer von zwei");
+        const float ms = S(15 * std::max(0.8f, k));
+        Label(dl, BoldFont(), ms, {x + (cell_w - TextSize(BoldFont(), ms, maybe).x) * 0.5f, name_y + name_size},
+              Rgba(140, 170, 220), maybe);
+      }
+    }
+    // More below: a small arrow under the grid.
+    if (gem_scroll_ < gem_max_scroll_) {
+      const float ax = (a.x + b.x) * 0.5f, ay = top + float(rows_visible) * cell_h;
+      dl->AddTriangleFilled({ax - S(12), ay}, {ax + S(12), ay}, {ax, ay + S(12)}, kGold);
+    }
   }
 
   void DrawList(ImDrawList* dl, ImVec2 a, ImVec2 b) {
@@ -385,10 +554,14 @@ class AchievementsMenu final : public rex::ui::ImGuiDialog {
       const float y = a.y + float(i - scroll_) * (row_h + gap);
       const ImVec2 r0{a.x, y}, r1{b.x - S(14), y + row_h};
       const bool focused = i == focus_;
-      GradientRect(dl, r0, r1, r.unlocked ? Rgba(52, 66, 128, 235) : Rgba(30, 34, 62, 225),
-                   r.unlocked ? Rgba(34, 44, 94, 235) : Rgba(22, 24, 46, 225), S(16));
-      dl->AddRect(r0, r1, focused ? kGold : Rgba(255, 255, 255, 30), S(16), 0,
-                  focused ? S(3) : S(1.5f));
+      if (page_classic_) {
+        GradientRect(dl, r0, r1, r.unlocked ? Rgba(52, 66, 128, 235) : Rgba(30, 34, 62, 225),
+                     r.unlocked ? Rgba(34, 44, 94, 235) : Rgba(22, 24, 46, 225), S(16));
+        dl->AddRect(r0, r1, focused ? kGold : Rgba(255, 255, 255, 30), S(16), 0,
+                    focused ? S(3) : S(1.5f));
+      } else {
+        DrawListRow(dl, r0, r1, focused);
+      }
       // The icon, greyed while locked.
       const float is = row_h - S(20);
       const ImVec2 i0{r0.x + S(10), r0.y + S(10)}, i1{i0.x + is, i0.y + is};
@@ -431,6 +604,11 @@ class AchievementsMenu final : public rex::ui::ImGuiDialog {
   std::function<void()> on_done_;
   std::vector<Row> rows_;
   int focus_ = 0, scroll_ = 0, visible_ = 1;
+  std::optional<portal::SoulGemView> gems_;  // the Soul Gem page; none in a game without the cache
+  bool show_gems_ = false;
+  bool page_classic_ = false;
+  size_t gem_slot_ = 0;
+  int gem_scroll_ = 0, gem_max_scroll_ = 0;
   bool done_ = false;
   bool first_frame_ = true;
   bool waiting_for_release_ = true;
@@ -481,6 +659,8 @@ void RegisterAchievementsMenu(rex::ui::ImGuiDrawer* drawer,
   g_registered.store(true, std::memory_order_release);
   // A cheat already on from the settings file holds the unlocks from the start (CheatSetting).
   UpdateCheatHold();
+  // The window's icon from the exe (title_icon.h): every game passes the runtime and app context here.
+  StartTitleIcon(runtime, app_context);
 }
 
 void ToggleAchievementsMenu() {
@@ -504,6 +684,7 @@ void ToggleAchievementsMenu() {
 
 void ShutdownAchievementsMenu() {
   g_cache_stop = true;
+  StopTitleIcon();
   g_menu.reset();
 }
 
@@ -565,8 +746,12 @@ Setting AchievementsSetting() {
   Setting s;
   s.en = "Achievements";
   s.de = "Erfolge";
-  s.help_en = "Every achievement of the game, the unlocked ones first (also with F7).";
-  s.help_de = "Alle Erfolge des Spiels, die freigeschalteten zuerst (auch mit F7).";
+  // The Soul Gem page is only in the games that leave the Soul Gem list (CacheSoulGems; not Giants yet, code review
+  // 2026-12-08); the help says so instead of promising it everywhere.
+  s.help_en = "Every achievement of the game, the unlocked ones first (also with F7). In the games that list them, Y "
+              "there shows the Soul Gems your saves hold.";
+  s.help_de = "Alle Erfolge des Spiels, die freigeschalteten zuerst (auch mit F7). In den Spielen, die sie auflisten, "
+              "zeigt Y dort die Seelensteine deiner Spielst\xC3\xA4nde.";
   s.action = [] { ToggleAchievementsMenu(); };
   return s;
 }
@@ -579,6 +764,7 @@ struct CheatCvar {
 };
 std::mutex g_cheat_mutex;
 std::vector<CheatCvar> g_cheat_cvars;  // CheatSetting's, each once
+bool g_edited_figure = false;          // SetEditedFigureOnPortal; under g_cheat_mutex
 
 bool CheatOn(const CheatCvar& cheat) {
   const std::string value = rex::cvar::GetFlagByName(cheat.cvar);
@@ -609,19 +795,36 @@ void UpdateCheatHold() {
     for (const CheatCvar& cheat : g_cheat_cvars) {
       if (CheatOn(cheat)) on += (on.empty() ? "" : ", ") + cheat.cvar;
     }
+    if (g_edited_figure) on += (on.empty() ? "" : ", ") + std::string("an edited figure on the portal");
   }
+  // "No achievements with cheats" off: they unlock with cheats on too (CheatsPauseAchievementsSetting).
+  const bool hold = !on.empty() && REXCVAR_GET(cheats_pause_achievements);
   if (rex::system::AchievementManager* manager = g_manager()) {
-    manager->SetUnlocksHeld(!on.empty(), on.empty() ? std::string() : "cheats on: " + on);
+    manager->SetUnlocksHeld(hold, hold ? "cheats on: " + on : std::string());
   }
 }
 
 }  // namespace
 
+void SetEditedFigureOnPortal(bool there) {
+  {
+    std::lock_guard lock(g_cheat_mutex);
+    if (g_edited_figure == there) return;
+    g_edited_figure = there;
+  }
+  UpdateCheatHold();
+}
+
 Setting CheatSetting(Setting setting) {
-  setting.help_en += "\n\nWhile this is on, achievements don't unlock.";
-  setting.help_de += "\n\nSolange das an ist, werden keine Erfolge freigeschaltet.";
-  // Behind show_cheats: greyed as soon as it goes off, gone from the page the next time the menu
-  // opens.
+  setting.help_en += "\n"
+                     "\n"
+                     "While this is on, achievements don't unlock (unless \"No achievements with cheats\" is off).";
+  setting.help_de +=
+      "\n"
+      "\n"
+      "Solange das an ist, werden keine Erfolge freigeschaltet (au\xC3\x9F" "er \xE2\x80\x9EKeine Erfolge mit "
+      "Cheats\xE2\x80\x9C ist aus).";
+  // Behind show_cheats: on the page as long as it is on.
   setting.shown_by = "show_cheats";
   if (setting.enabled_by.empty()) setting.enabled_by = "show_cheats";
   static bool show_cheats_watched = false;
@@ -652,12 +855,33 @@ Setting CheatSetting(Setting setting) {
   return setting;
 }
 
+Setting CheatsPauseAchievementsSetting() {
+  static bool watched = false;
+  if (!watched) {
+    watched = true;
+    rex::cvar::RegisterChangeCallback("cheats_pause_achievements",
+                                      [](std::string_view, std::string_view) { UpdateCheatHold(); });
+  }
+  Setting setting{"cheats_pause_achievements", "No achievements with cheats", "Keine Erfolge mit Cheats",
+                  "On: while a cheat is on, achievements don't unlock.\n"
+                  "Off: they unlock with cheats too.\n"
+                  "A figure on the portal that was changed in the figure editor counts as a cheat.\n"
+                  "\n"
+                  "Your achievements are only on this PC either way.",
+                  "An: Solange ein Cheat an ist, werden keine Erfolge freigeschaltet.\n"
+                  "Aus: Sie werden auch mit Cheats freigeschaltet.\n"
+                  "Eine Figur auf dem Portal, die im Figuren-Editor ge\xC3\xA4ndert wurde, z\xC3\xA4hlt als Cheat.\n"
+                  "\n"
+                  "Deine Erfolge bleiben so oder so nur auf diesem PC."};
+  setting.shown_by = "show_cheats";
+  setting.enabled_by = "show_cheats";
+  return setting;
+}
+
 Setting ShowCheatsSetting() {
   return {"show_cheats", "Show cheats", "Cheats anzeigen",
-          "Off takes every cheat off this page and switches them off; achievements unlock as usual "
-          "again. The page leaves them out from the next time the menu opens.",
-          "Aus nimmt alle Cheats von dieser Seite und schaltet sie ab; Erfolge werden wieder normal "
-          "freigeschaltet. Ab dem n\xC3\xA4" "chsten \xC3\x96" "ffnen des Men\xC3\xBC" "s fehlen sie hier."};
+          "Off takes every cheat off this page and switches them off; achievements unlock as usual again.",
+          "Aus nimmt alle Cheats von dieser Seite und schaltet sie ab; Erfolge werden wieder normal freigeschaltet."};
 }
 
 namespace {
@@ -676,7 +900,7 @@ Setting GoldMultiplierCheatSetting() {
   Setting s{"cheat_gold_multiplier", "Gold multiplier", "Gold-Multiplikator",
             "Gold your Skylanders pick up counts this many times. The game saves it to the figure "
             "like any gold it earns, up to its limit of 65000.",
-            "Gold, das deine Skylander aufsammeln, z\xC3\xA4hlt so viele Male. Das Spiel speichert "
+            "Gold, das deine Skylander aufsammeln, z\xC3\xA4hlt so oft. Das Spiel speichert "
             "es auf der Figur wie verdientes Gold, bis zur Grenze von 65000."};
   s.options = MultiplierOptions();
   return CheatSetting(std::move(s));
@@ -686,8 +910,19 @@ Setting XpMultiplierCheatSetting() {
   Setting s{"cheat_xp_multiplier", "XP multiplier", "EP-Multiplikator",
             "XP your Skylanders pick up counts this many times, so they level up faster. The game "
             "saves the levels to the figure.",
-            "EP, die deine Skylander aufsammeln, z\xC3\xA4hlen so viele Male, sie steigen also "
+            "EP, die deine Skylander aufsammeln, z\xC3\xA4hlen so oft, sie steigen also "
             "schneller auf. Das Spiel speichert die Stufen auf der Figur."};
+  s.options = MultiplierOptions();
+  return CheatSetting(std::move(s));
+}
+
+Setting GearbitMultiplierCheatSetting() {
+  Setting s{"cheat_gearbit_multiplier", "Gearbit multiplier", "Gearbit-Multiplikator",
+            "Gearbits you pick up count this many times. What you win, buy or get back stays as it is. The game "
+            "keeps them in its save. In a Soul Gem or Nuzlocke run this stays off.",
+            "Gearbits, die du aufsammelst, z\xC3\xA4hlen so oft. Was du gewinnst, kaufst oder "
+            "zur\xC3\xBC" "ckbekommst, bleibt gleich. Das Spiel speichert sie im Spielstand. Im "
+            "Seelenstein- oder Nuzlocke-Durchlauf bleibt das aus."};
   s.options = MultiplierOptions();
   return CheatSetting(std::move(s));
 }
@@ -700,9 +935,13 @@ int CheatXpMultiplier() {
   return REXCVAR_GET(show_cheats) ? Multiplier(REXCVAR_GET(cheat_xp_multiplier)) : 1;
 }
 
+int CheatGearbitMultiplier() {
+  return REXCVAR_GET(show_cheats) && !run::Active() ? Multiplier(REXCVAR_GET(cheat_gearbit_multiplier)) : 1;
+}
+
 Setting FullGoldCheatSetting() {
   return CheatSetting(
-      {"cheat_full_gold", "Full gold", "Volles Gold",
+      {"cheat_full_gold", "Max gold", "Maximales Gold",
        "Every Skylander you put on the portal comes with full gold (65000) and keeps it like gold "
        "it earned. Its backups (portal menu, details, Y) still have the old amount.",
        "Jeder Skylander, den du aufs Portal stellst, kommt mit vollem Gold (65000) und beh\xC3\xA4lt "

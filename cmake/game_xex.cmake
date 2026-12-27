@@ -13,8 +13,13 @@
 # each by its file name without the ending (".exe" is added on Windows) and the code pin of the disc it is built
 # from. A disc with that code starts that exe; the entry for this build's own code is skipped, so every build of the
 # game passes the same list (2026-11-26, SuperChargers' French / Dutch and Scandinavian discs).
+#
+# UPDATES <name>@<base SHA-256>@<update SHA-256> ...: the exes of the game's title updates (src/xex/title_update.h),
+# each by its file name without the ending, the SHA-256 of the disc's default.xex it patches and of its default.xexp.
+# The player's update\ beside rom\ holding that update, on that disc, starts that exe. A build whose rom\ holds
+# default.xexp at configure time is an update's own exe ("own_update=" in the list; 2026-12-14, Imaginators 1.1.0).
 function(skylanders_game_xex)
-    cmake_parse_arguments(ARG "" "TARGET;PREFIX;TITLE;HASH_FILE" "SIBLINGS" ${ARGN})
+    cmake_parse_arguments(ARG "" "TARGET;PREFIX;TITLE;HASH_FILE" "SIBLINGS;UPDATES" ${ARGN})
     if(NOT ARG_TARGET OR NOT ARG_PREFIX OR NOT ARG_TITLE OR NOT ARG_HASH_FILE)
         message(FATAL_ERROR "skylanders_game_xex: TARGET, PREFIX, TITLE and HASH_FILE are needed")
     endif()
@@ -75,6 +80,41 @@ function(skylanders_game_xex)
         string(REPLACE "@" "${CMAKE_EXECUTABLE_SUFFIX}@" sibling "${sibling}")
         string(APPEND hashes ",sibling=${sibling}")
     endforeach()
+    set(listed_updates "")
+    foreach(update IN LISTS ARG_UPDATES)
+        if(NOT update MATCHES "^[A-Za-z0-9_.-]+@[0-9a-fA-F]+@[0-9a-fA-F]+$")
+            message(FATAL_ERROR "skylanders_game_xex: UPDATES entries are <exe name>@<base SHA-256>@<update SHA-256> (got ${update})")
+        endif()
+        string(REGEX REPLACE "^([^@]+)@([^@]+)@(.*)$" "\\1;\\2;\\3" update_parts "${update}")
+        list(GET update_parts 0 update_name)
+        list(GET update_parts 1 update_base)
+        list(GET update_parts 2 update_hash)
+        string(LENGTH "${update_base}" update_base_len)
+        string(LENGTH "${update_hash}" update_hash_len)
+        if(NOT update_base_len EQUAL 64 OR NOT update_hash_len EQUAL 64 OR update_name STREQUAL "." OR update_name STREQUAL "..")
+            message(FATAL_ERROR "skylanders_game_xex: UPDATES entries are <exe name>@<base SHA-256>@<update SHA-256> (got ${update})")
+        endif()
+        string(APPEND hashes ",update=${update_name}${CMAKE_EXECUTABLE_SUFFIX}@${update_base}@${update_hash}")
+        string(TOLOWER "${update_hash}" update_hash_lower)
+        list(APPEND listed_updates "${update_hash_lower}")
+    endforeach()
+    # This build is a title update's own exe when its rom\ holds the update's default.xexp beside the disc
+    # (title_update.h): the codegen applied it, so the code is the updated one.
+    set(own_update_file "${CMAKE_CURRENT_SOURCE_DIR}/rom/default.xexp")
+    # A default.xexp put there later takes a reconfigure (the game refuses to start with one it doesn't list: the
+    # rom\ check of title_update.h), so it is a dependency only while it is there.
+    if(EXISTS "${own_update_file}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${own_update_file}")
+        file(SHA256 "${own_update_file}" own_update)
+        # Its UPDATES entry names the disc it patches: without one the game couldn't check its disc, and the disc's
+        # own exe would never start this one (code review 2026-12-15).
+        if(NOT own_update IN_LIST listed_updates)
+            message(FATAL_ERROR "skylanders_game_xex: rom/default.xexp (${own_update}) is no update in UPDATES: "
+                                "add its entry, or take it out of rom/")
+        endif()
+        message(STATUS "${ARG_PREFIX}: a title update's own exe, rom/default.xexp ${own_update}")
+        string(APPEND hashes ",own_update=${own_update}")
+    endif()
     # The code this build is recompiled from: the pin of the game's own rom/default.xex (cmake/xex_pin.py), as
     # "code=<pin>" in the list. A disc with other code is refused at start even when its hash or pin is listed (Core
     # of Light #118, #135, 2026-11-22: the SuperChargers downloads are built from the En/De disc's code; the French /
@@ -118,27 +158,22 @@ function(skylanders_game_xex)
         file(STRINGS "${iss}" version_line REGEX "^#define MyAppVersion \"")
         string(REGEX REPLACE "^#define MyAppVersion \"([^\"]+)\".*$" "\\1" version "${version_line}")
     endif()
-    set(commit "unknown")
-    find_package(Git QUIET)
-    if(GIT_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git/HEAD")
-        execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${CMAKE_CURRENT_SOURCE_DIR}" rev-parse --short HEAD
-                        OUTPUT_VARIABLE commit OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-        execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${CMAKE_CURRENT_SOURCE_DIR}" symbolic-ref -q HEAD
-                        OUTPUT_VARIABLE head_ref OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/.git/HEAD")
-        if(head_ref AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git/${head_ref}")
-            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/.git/${head_ref}")
-        endif()
-        if(NOT commit)
-            set(commit "unknown")
-        endif()
+    skylanders_git_commit("${CMAKE_CURRENT_SOURCE_DIR}" commit)
+    # Who made it, in the exe itself and as the log's second line (OriginLine): the repository is the installer
+    # script's name.
+    set(repository "${ARG_PREFIX}")
+    if(iss)
+        cmake_path(GET iss STEM LAST_ONLY repository)
     endif()
+    skylanders_version_info(${ARG_TARGET} DESCRIPTION "${ARG_TITLE}, unofficial PC port (${repository})"
+        VERSION "${version}" REPOSITORY "${repository}" LINE origin)
+    skylanders_sdk_version_info("${REXSDK_DIR}")
     set(build_info "${CMAKE_CURRENT_BINARY_DIR}/${ARG_PREFIX}_build_version.cpp")
     file(CONFIGURE OUTPUT "${build_info}" CONTENT
-         "// Generated by skylanders_game_xex (cmake/game_xex.cmake).\nnamespace skylanders::xex {\nconst char* GameVersion() { return \"${version}\"; }\nconst char* GameCommit() { return \"${commit}\"; }\n}  // namespace skylanders::xex\n")
+         "// Generated by skylanders_game_xex (cmake/game_xex.cmake).\nnamespace skylanders::xex {\nconst char* GameVersion() { return \"${version}\"; }\nconst char* GameCommit() { return \"${commit}\"; }\nconst char* OriginLine() { return \"${origin}\"; }\n}  // namespace skylanders::xex\n")
 
     add_library(${ARG_PREFIX}_verify STATIC "${src}/xex/xex_verify.cpp" "${src}/xex/build_info.cpp"
-                "${src}/xex/sibling_build.cpp"
+                "${src}/xex/sibling_build.cpp" "${src}/xex/title_update.cpp"
                 "${build_info}" "${REXSDK_DIR}/thirdparty/crypto/sha256.cpp")
     target_include_directories(${ARG_PREFIX}_verify PUBLIC "${src}")
     target_include_directories(${ARG_PREFIX}_verify PRIVATE "${REXSDK_DIR}/thirdparty")
@@ -152,12 +187,17 @@ function(skylanders_game_xex)
     add_executable(${ARG_PREFIX}_xexcheck "${src}/xex/xex_check_cli.cpp")
     target_link_libraries(${ARG_PREFIX}_xexcheck PRIVATE ${ARG_PREFIX}_verify)
     target_compile_definitions(${ARG_PREFIX}_xexcheck PRIVATE ${defs})
+    skylanders_version_info(${ARG_PREFIX}_xexcheck DESCRIPTION "${ARG_TITLE}, disc check (${repository})"
+        VERSION "${version}" REPOSITORY "${repository}")
 
     enable_testing()
     set(tests "${lib}/tests")
     add_executable(${ARG_PREFIX}_tests "${tests}/xex_verify_test.cpp")
     target_link_libraries(${ARG_PREFIX}_tests PRIVATE ${ARG_PREFIX}_verify)
     add_test(NAME xex_verify COMMAND ${ARG_PREFIX}_tests)
+    add_executable(${ARG_PREFIX}_title_update_test "${tests}/title_update_test.cpp")
+    target_link_libraries(${ARG_PREFIX}_title_update_test PRIVATE ${ARG_PREFIX}_verify)
+    add_test(NAME title_update COMMAND ${ARG_PREFIX}_title_update_test)
     # Runs the built <PREFIX>_xexcheck against a non-ASCII path (argv narrowing on Windows); it has to
     # be in the same output directory at test time.
     add_executable(xex_check_cli_argv_test "${tests}/xex_check_cli_argv_test.cpp")
