@@ -4,6 +4,10 @@
 #include <cctype>
 #include <cstdlib>
 
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
+
 namespace skylanders {
 
 namespace {
@@ -46,6 +50,14 @@ SystemLocale ParsePosixLocale(std::string_view value) {
 }
 
 SystemLocale CurrentPosixLocale() {
+#if defined(__ANDROID__)
+  // An app has no LANG: the language chosen in Android's settings, else the one the device came with ("de-DE").
+  for (const char* name : {"persist.sys.locale", "ro.product.locale"}) {
+    char value[PROP_VALUE_MAX] = "";
+    if (__system_property_get(name, value) <= 0) continue;
+    if (SystemLocale parsed = ParsePosixLocale(value); !parsed.language.empty()) return parsed;
+  }
+#endif
   for (const char* var : {"LC_ALL", "LC_MESSAGES", "LANG"}) {
     if (const char* val = std::getenv(var); val && *val) {
       if (SystemLocale parsed = ParsePosixLocale(val); !parsed.language.empty()) return parsed;

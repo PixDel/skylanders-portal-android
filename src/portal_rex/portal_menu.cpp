@@ -9619,6 +9619,7 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
   std::vector<BackupEntry> backups_;
   size_t backup_ = 0;
   size_t backup_scroll_ = 0;
+  float wheel_ = 0.0f;  // ScrollList's: the open list's part of a notch
   size_t followed_backup_ = SIZE_MAX;
   bool backup_ask_ = false;
   int backup_ask_choice_ = 1;  // 0 yes, 1 no
@@ -12149,6 +12150,7 @@ void PortalScreenComing(uint32_t user) {
 
 std::atomic<bool> g_picture_cache_stop{false};
 
+namespace {
 // Every picture made with the immediate drawer.
 void DropPictures() {
   g_textures.clear();
@@ -12168,6 +12170,7 @@ void DropPictures() {
   g_resolution_steps_tried = false;
   g_menu_bar_tried = false;
 }
+}  // namespace
 
 void ShutdownPortalMenu() {
   // When the game ends by itself; closing its window has done this before (OnWindowCloseRequested), then it does nothing.

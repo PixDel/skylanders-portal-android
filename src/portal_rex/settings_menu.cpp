@@ -99,10 +99,10 @@ REXCVAR_DEFINE_BOOL(started_by_launcher, false, "Launcher",
                     "Graphics page and the start-up settings, which the launcher sets");
 
 namespace skylanders {
+bool CanRestartGame();  // below
 namespace {
 
-void RestartGame();      // below
-bool CanRestartGame();   // below
+void RestartGame(bool plain = false);  // below
 
 using namespace menu_draw;
 using rex::input::DeviceId;
@@ -2088,7 +2088,7 @@ namespace {
 // (SSAActivity.restartGame).
 constexpr const char kPlainFlag[] = "--plain_picture=true";
 
-void RestartGame(bool plain = false) {
+void RestartGame(bool plain) {
 #if defined(__ANDROID__)
   JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
   jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
