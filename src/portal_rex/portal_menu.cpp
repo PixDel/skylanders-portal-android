@@ -10290,7 +10290,7 @@ class SwapRowOverlay final : public rex::ui::ImGuiDialog {
     for (const std::filesystem::path& file : {ReadPinnedFrom(user), ReadRecentFrom(user)}) {
       std::error_code ec;
       const auto time = std::filesystem::last_write_time(file, ec);
-      seen += ec ? "-" : std::to_string(time.time_since_epoch().count());
+      seen += ec ? "-" : std::to_string(static_cast<long long>(time.time_since_epoch().count()));
     }
     if (on_portal == row.on_portal && seen == row.seen) return;
     if (!on_portal.empty() && on_portal != row.on_portal) row.changed = now;
