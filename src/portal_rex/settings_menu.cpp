@@ -2245,9 +2245,9 @@ void AddQuitSettings(SettingsPage& page) {
     hud.en = "Hide / show the HUD";
     hud.de = "HUD aus- / einblenden";
 #if defined(__ANDROID__)
-    hud.help_en = "For screenshots: the game's picture without its displays, dialogs and menus (native renderer).\n"
+    hud.help_en = "For screenshots: the game's picture without its displays, dialogs and menus (NativeX renderer only).\n"
                   "Again here to bring them back. Not saved.";
-    hud.help_de = "F\xC3\xBCr Screenshots: das Spielbild ohne Anzeigen, Textboxen und Men\xC3\xBCs (nativer Renderer).\n"
+    hud.help_de = "F\xC3\xBCr Screenshots: das Spielbild ohne Anzeigen, Textboxen und Men\xC3\xBCs (nur mit dem Renderer NativeX).\n"
                   "Nochmal hier, um sie zur\xC3\xBC" "ckzuholen. Wird nicht gespeichert.";
 #else
     hud.help_en = "For screenshots: the game's picture without its displays, dialogs and menus (native renderer).\n"

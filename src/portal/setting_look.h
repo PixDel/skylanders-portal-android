@@ -116,6 +116,7 @@ inline Look LookOf(std::string_view cvar, std::string_view english) {
       {"render_target_path_d3d12", {kChip, kCard}},
       {"d3d12_adapter", {kChip, kCard}},
       {"gpu_backend", {kChip, kCard}},
+      {"Renderer", {kChip, kCard}},  // the Android ports' row over two settings (renderer_setting.h)
       {"language", {kGlobe, kPlaying}},
       {"skip_*", {kSkip, kPlaying}},
       {"movie_skip_buttons", {kSkip, kPlaying}},
