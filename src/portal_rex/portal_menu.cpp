@@ -7846,7 +7846,7 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
     const float margin = std::max(W * 0.04f, (W - S(1900)) / 2);
     const float x0 = margin, x1 = W - margin;
     const float hero_w = std::min(S(580), (x1 - x0) * 0.33f);
-    const float grid1 = x1 - hero_w - S(46), foot = S(934);
+    const float grid1 = x1 - hero_w - S(46), foot = H - S(146);  // the bottom as DrawMenuPage has it
     HandleInput(actions);
     if (state_ == State::kDone || state_ == State::kWaiting) return;
 
@@ -7918,7 +7918,7 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
     if (state_ == State::kRun) DrawRun(dl, area0, area1);
     if (state_ == State::kOlderHint) DrawOlderHint(dl, area0, area1);
 
-    const ImVec2 bar0{x0 - S(16), S(956)}, bar1{x1 + S(16), S(1044)};
+    const ImVec2 bar0{x0 - S(16), H - S(124)}, bar1{x1 + S(16), H - S(36)};
     DrawMenuBar(dl, bar0, bar1);
     std::vector<Button> buttons = FooterLine(bar1.x - bar0.x - S(120), S(14));
     // The two buttons for the tabs stand beside them, the element is left and right.

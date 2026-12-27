@@ -66,10 +66,11 @@ MenuPage DrawMenuPage(ImDrawList* dl, float width, float height, const char* tit
   const float x0 = (width - w) / 2, x1 = (width + w) / 2;
   const float outer = std::max(width * 0.04f, (width - S(1900)) / 2);
   OutlinedLabel(dl, TitleFont(), S(40), {x0, CapCentredY(S(68) + S(29) * 0.85f, S(40))}, kGold, title, S(2));
-  const ImVec2 bar0{outer - S(16), S(956)}, bar1{width - outer + S(16), S(1044)};
+  // From the bottom up: with a menu_scale above 1 the screen is less than 1080 units high.
+  const ImVec2 bar0{outer - S(16), height - S(124)}, bar1{width - outer + S(16), height - S(36)};
   DrawMenuBar(dl, bar0, bar1);
   page.a = {x0, S(158)};
-  page.b = {x1, S(934)};
+  page.b = {x1, height - S(146)};
   page.hints = {std::max(x0, bar0.x + S(58)), (bar0.y + bar1.y) / 2 - S(17)};
   page.hints_right = std::min(x1, bar1.x - S(58));
   return page;

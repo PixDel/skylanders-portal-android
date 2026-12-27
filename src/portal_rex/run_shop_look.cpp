@@ -123,7 +123,7 @@ ShopHit DrawShopPage(ImDrawList* dl, ImVec2 display, const ShopLook& look) {
   ShopHit hit;
   // The menus' page is 1080 high. In a window narrower than 4:3 it gets smaller and stays in the middle.
   SetScale(std::min(display.y / 1080.0f, display.x / 1440.0f));
-  const float height = S(1080), down = std::floor((display.y - height) / 2);
+  const float height = std::min(S(1080), display.y), down = std::floor((display.y - height) / 2);
   if (down > 0) {
     const ImU32 dark = NewLook() ? kBackdrop : Rgba(6, 10, 30, 120);
     dl->AddRectFilled({0, 0}, {display.x, down}, dark);
