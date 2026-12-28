@@ -124,11 +124,13 @@ Outcome OutcomeText(bool ok, bool aside) { return !ok ? kFailed : aside ? kSaved
 
 // Where a picture goes: the first of these that takes it. The second one isn't where the player looks for it.
 std::vector<std::filesystem::path> PhotoFolders() {
+#if !defined(__ANDROID__)  // there every start has its data folder and none is started_by_launcher
   const std::string root = REXCVAR_GET(user_data_root);
   if (!root.empty() && !REXCVAR_GET(started_by_launcher)) {
     // A run with its own data folder keeps its pictures there: a test never writes into the player's Pictures.
     return {std::filesystem::path(std::u8string(root.begin(), root.end())) / "Photos"};
   }
+#endif
   std::filesystem::path folder = PicturesFolder();
   if (!folder.empty()) {
     folder = folder / "Skylanders" / std::filesystem::path(std::u8string(g_game.name.begin(), g_game.name.end()));
