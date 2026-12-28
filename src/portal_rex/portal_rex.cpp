@@ -947,6 +947,68 @@ void WorkOnFigureFiles(bool all) {
   }
 }
 
+void WakeFigureFileThread();
+
+// What the game wrote to a figure, into its file.
+void SaveGameFigure(int slot, const skylanders::portal::WrittenFigure& data, const std::filesystem::path& source) {
+  BackUpBeforeFirstSave(source);
+  skylanders::portal::SaveError failure;
+  // The game writes several blocks a second and stands while one is saved: a file that stays busy is waited for once.
+  const int tries = skylanders::FigureSaveFailing(source) ? 1 : 5;
+  const bool saved = Saver().Save(source, data, tries, &failure, std::chrono::steady_clock::now());
+  WakeFigureFileThread();
+  if (saved) {
+    REXLOG_INFO("Portal: saved changes back to slot {}'s figure file", slot);
+  } else {
+    static constexpr const char* kWhat[] = {"no error", "no new file can be made in its folder", "the disk is full",
+                                            "the file is read-only", "the file can't be replaced"};
+    REXLOG_WARN("Portal: could not save changes back to slot {}'s figure file: {} (error {})", slot,
+                kWhat[static_cast<int>(failure.what)], failure.code);
+  }
+  skylanders::NoteFigureSave(source, failure.what);
+  TellChangedElsewhere();
+}
+
+#if defined(__ANDROID__)
+// Android: a new file takes about 0.1 s on a memory card (its media database is told each time), and the game, which
+// stands while it saves, stuttered at every coin (Ayn Thor, 2026-12-28). So the saves wait here for the thread below.
+struct QueuedFigure {
+  int slot;
+  skylanders::portal::WrittenFigure data;
+  std::filesystem::path file;
+};
+std::mutex g_queued_mutex, g_saving_queued_mutex;  // the second one is held until the taken ones are in their files
+std::vector<QueuedFigure> g_queued_figures;
+
+void QueueFigureSave(int slot, const skylanders::portal::WrittenFigure& data, const std::filesystem::path& file) {
+  {
+    std::lock_guard lock(g_queued_mutex);
+    const auto it = std::find_if(g_queued_figures.begin(), g_queued_figures.end(),
+                                 [&](const QueuedFigure& queued) { return queued.file == file; });
+    if (it != g_queued_figures.end()) {
+      it->slot = slot;
+      it->data = data;
+    } else {
+      g_queued_figures.push_back({slot, data, file});
+    }
+  }
+  WakeFigureFileThread();
+}
+#endif
+
+// The files hold all the game has written up to now, or the saver keeps it.
+void SaveQueuedFigures() {
+#if defined(__ANDROID__)
+  std::lock_guard saving(g_saving_queued_mutex);
+  std::vector<QueuedFigure> queued;
+  {
+    std::lock_guard lock(g_queued_mutex);
+    queued.swap(g_queued_figures);
+  }
+  for (const QueuedFigure& figure : queued) SaveGameFigure(figure.slot, figure.data, figure.file);
+#endif
+}
+
 // Beside the game, which stands while it saves: from the first save on.
 void WakeFigureFileThread() {
   static auto* mutex = new std::mutex;
@@ -964,8 +1026,18 @@ void WakeFigureFileThread() {
             wake->wait(lock, [] { return asked; });
             asked = false;
           }
+          SaveQueuedFigures();
           while (Saver().Busy()) {
+#if defined(__ANDROID__)
+            {
+              std::unique_lock lock(*mutex);
+              wake->wait_for(lock, std::chrono::milliseconds(500), [] { return asked; });
+              asked = false;
+            }
+            SaveQueuedFigures();
+#else
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
+#endif
             WorkOnFigureFiles(false);
           }
         }
@@ -993,22 +1065,11 @@ skylanders::portal::SoftwarePortal* SetUpSoftwarePortal() {
       skylanders::NoteNetworkFigureWrite(slot, data);
       return;
     }
-    BackUpBeforeFirstSave(*source);
-    skylanders::portal::SaveError failure;
-    // The game writes several blocks a second and stands while one is saved: a file that stays busy is waited for once.
-    const int tries = skylanders::FigureSaveFailing(*source) ? 1 : 5;
-    const bool saved = Saver().Save(*source, data, tries, &failure, std::chrono::steady_clock::now());
-    WakeFigureFileThread();
-    if (saved) {
-      REXLOG_INFO("Portal: saved changes back to slot {}'s figure file", slot);
-    } else {
-      static constexpr const char* kWhat[] = {"no error", "no new file can be made in its folder", "the disk is full",
-                                              "the file is read-only", "the file can't be replaced"};
-      REXLOG_WARN("Portal: could not save changes back to slot {}'s figure file: {} (error {})", slot,
-                  kWhat[static_cast<int>(failure.what)], failure.code);
-    }
-    skylanders::NoteFigureSave(*source, failure.what);
-    TellChangedElsewhere();
+#if defined(__ANDROID__)
+    QueueFigureSave(slot, data, *source);
+#else
+    SaveGameFigure(slot, data, *source);
+#endif
   });
   // Trace-log every 'Q'/'W' figure block, matching UsbPortal's own research logging, so both
   // backends produce comparable "Portal figure research: ..." lines for the future offset
@@ -1476,6 +1537,7 @@ struct ReadyFigure {
 // different causes looked the same). Never the file's name or path: players share their logs, and both can hold their own name.
 std::optional<ReadyFigure> MakeReady(portal::SoftwarePortal* software, int slot, const std::filesystem::path& path, bool share) {
   const std::string name = portal::FigureLogName(path);
+  SaveQueuedFigures();
   auto figure = portal::LoadFigureFile(path);
   // Saved by the game and refused by the file: that is the figure, not the older one in the file.
   const auto unsaved = Saver().Unsaved(path);
@@ -1561,7 +1623,10 @@ bool PlaceFigureFromFile(int slot, const std::filesystem::path& path, bool share
   return !PlaceFiguresFromFiles({{slot, path}}, share).empty();
 }
 
-void SaveFigureFilesNow() { WorkOnFigureFiles(true); }
+void SaveFigureFilesNow() {
+  SaveQueuedFigures();
+  WorkOnFigureFiles(true);
+}
 
 void ApplyPortalMode() {
   if (REXCVAR_GET(portal_mode) == g_running_mode) return;
