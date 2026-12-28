@@ -20,6 +20,11 @@ namespace skylanders {
 
 // Documents (the shell's known folder, so a moved Documents folder counts).
 std::filesystem::path DocumentsFolder();
+// Pictures (the shell's known folder; on Linux the desktop's, user-dirs.dirs); empty if there is none.
+std::filesystem::path PicturesFolder();
+// A folder out of the text of a user-dirs.dirs, by its name there ("XDG_PICTURES_DIR"); empty when it isn't named, names
+// no whole path, or is the home folder itself, which stands for "none" there.
+std::string XdgFolder(std::string_view dirs, std::string_view name, const std::string& home);
 // Documents\Skylanders.
 std::filesystem::path DefaultDataFolder();
 // Where a picked data folder is written down for every game: %APPDATA%\Skylanders\data-folder.txt,
@@ -70,7 +75,8 @@ bool UnusedFolder(const std::filesystem::path& folder);
 // `on_file` (optional) hears each file before it is copied, for a progress display.
 CopyResult CopyFolderVerified(const std::filesystem::path& from, const std::filesystem::path& to,
                               const std::function<void(const std::filesystem::path&)>& on_file = {});
-// Whether each file under `old_dir` is under `new_dir` too (before the old one may be deleted).
+// Whether each file under `old_dir` is under `new_dir` too (before the old one may be deleted), and none is newer than the one there: a
+// game that ran during the copy, or an older version of it, may have gone on saving in the old place.
 bool AllFilesThere(const std::filesystem::path& old_dir, const std::filesystem::path& new_dir);
 // Leaves the note in `old_dir` that it was copied to `new_dir`.
 void WriteMovedNote(const std::filesystem::path& old_dir, const std::filesystem::path& new_dir);

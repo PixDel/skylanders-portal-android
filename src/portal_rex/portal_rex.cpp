@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -31,12 +32,14 @@
 #include "portal/edited_figures.h"
 #include "portal/figure_catalog.h"
 #include "portal/figure_file.h"
+#include "portal/figure_saver.h"
 #include "portal/figure_stats.h"
 #include "portal_rex/achievements_ui.h"
 #include "portal_rex/closing.h"
 #include "portal_rex/network_figures.h"
 #include "portal_rex/shared_progress_play.h"
 #include "portal_rex/one_copy_guard.h"
+#include "portal_rex/portal_menu.h"
 #include "portal_rex/settings_menu.h"
 #include "portal_rex/settings_schema.h"
 #include "portal/hybrid/real_portal_bridge.h"
@@ -907,9 +910,69 @@ void BackUpBeforeFirstSave(const std::filesystem::path& file) {
   const std::filesystem::path copy = skylanders::portal::BackUpFigureFile(file, dir);
   if (copy.empty()) {
     REXLOG_WARN("Portal: could not back up a figure file before saving it");
+    std::lock_guard<std::mutex> lock(mutex);
+    last_copy[file] = now - std::chrono::minutes(29);  // again in a minute
   } else {
     REXLOG_INFO("Portal: backed up a figure file before saving it (Backups\\Figures)");
   }
+}
+
+// Never freed: its thread runs until the program ends.
+skylanders::portal::FigureSaver& Saver() {
+  static auto* saver = new skylanders::portal::FigureSaver([](const std::filesystem::path& file) {
+    return skylanders::portal::FigureBackupDir(file, Utf8ToPath(REXCVAR_GET(portal_figures_dir)));
+  });
+  return *saver;
+}
+
+// Says which figure files another game or program changed while this one had them: both states are kept, but only one of them is
+// the figure from now on, and the player has to know where the other one is.
+void TellChangedElsewhere() {
+  for (const std::filesystem::path& file : Saver().TakeChangedElsewhere()) {
+    REXLOG_WARN("Portal: a figure file was changed by another program while the game had the figure; one state is in the file, the "
+                "other one among its backups");
+    skylanders::NoteFigureChangedElsewhere(file);
+  }
+}
+
+// What is still open with the figures' files: a refused save again, and saved ones onto the disk itself.
+void WorkOnFigureFiles(bool all) {
+  for (const std::filesystem::path& file : Saver().TryAgain(std::chrono::steady_clock::now(), all)) {
+    REXLOG_INFO("Portal: a figure file took its changes after all");
+    skylanders::NoteFigureSave(file, skylanders::portal::SaveFailure::kNone);
+  }
+  TellChangedElsewhere();
+  for (const std::filesystem::path& file : Saver().TakeQuiet(std::chrono::steady_clock::now(), all)) {
+    skylanders::portal::FlushFigureFile(file);
+  }
+}
+
+// Beside the game, which stands while it saves: from the first save on.
+void WakeFigureFileThread() {
+  static auto* mutex = new std::mutex;
+  static auto* wake = new std::condition_variable;
+  static bool started = false, asked = false;  // under mutex
+  {
+    std::lock_guard lock(*mutex);
+    asked = true;
+    if (!started) {
+      started = true;
+      std::thread([] {
+        for (;;) {
+          {
+            std::unique_lock lock(*mutex);
+            wake->wait(lock, [] { return asked; });
+            asked = false;
+          }
+          while (Saver().Busy()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            WorkOnFigureFiles(false);
+          }
+        }
+      }).detach();
+    }
+  }
+  wake->notify_one();
 }
 
 // Builds a ready-to-use SoftwarePortal, wired the same way regardless of whether this is the
@@ -934,7 +997,9 @@ skylanders::portal::SoftwarePortal* SetUpSoftwarePortal() {
     skylanders::portal::SaveError failure;
     // The game writes several blocks a second and stands while one is saved: a file that stays busy is waited for once.
     const int tries = skylanders::FigureSaveFailing(*source) ? 1 : 5;
-    if (skylanders::portal::SaveFigureFileAtomic(*source, data, &failure, tries)) {
+    const bool saved = Saver().Save(*source, data, tries, &failure, std::chrono::steady_clock::now());
+    WakeFigureFileThread();
+    if (saved) {
       REXLOG_INFO("Portal: saved changes back to slot {}'s figure file", slot);
     } else {
       static constexpr const char* kWhat[] = {"no error", "no new file can be made in its folder", "the disk is full",
@@ -943,6 +1008,7 @@ skylanders::portal::SoftwarePortal* SetUpSoftwarePortal() {
                   kWhat[static_cast<int>(failure.what)], failure.code);
     }
     skylanders::NoteFigureSave(*source, failure.what);
+    TellChangedElsewhere();
   });
   // Trace-log every 'Q'/'W' figure block, matching UsbPortal's own research logging, so both
   // backends produce comparable "Portal figure research: ..." lines for the future offset
@@ -1011,6 +1077,8 @@ void ForgetEditedFigures() {
 // kept every portal alive for the whole process before this function could ever be called twice.
 // On failure (unknown mode, or USB requested but not found), logs a warning and leaves whatever
 // was already active running, rather than dropping to no portal.
+std::string g_running_mode;  // the portal_mode that runs, UI thread
+
 void SwitchPortalMode(std::string_view mode_text) {
   const auto mode = skylanders::portal::ParsePortalMode(mode_text);
   if (!mode) {
@@ -1019,6 +1087,7 @@ void SwitchPortalMode(std::string_view mode_text) {
                 mode_text);
     return;
   }
+  g_running_mode = std::string(mode_text);
   // The real portal is closed below while the bridge may be writing: a toy gets the save area it is at whole first.
   if (skylanders::portal::RealPortalBridge* bridge = g_bridge.load(); bridge && g_bridge_has_real.load()) {
     bridge->CloseAndWait(kToySaveLimit);
@@ -1068,6 +1137,11 @@ void SwitchPortalMode(std::string_view mode_text) {
     if (!dir_utf8.empty()) options.backup_dir = Utf8ToPath(dir_utf8) / "real";
     options.log = [](const std::string& text) { REXLOG_INFO("{}", text); };
     options.on_backup_in_use = [](const std::string& name) { skylanders::NoteRealToyLeftOut(name); };
+    options.save_file = [](const std::filesystem::path& file, const skylanders::portal::FigureData& data) {
+      const bool saved = Saver().Put(file, data, std::chrono::steady_clock::now());
+      WakeFigureFileThread();
+      return saved;
+    };
     options.on_save = [](const std::string& name, bool saved) { skylanders::NoteRealToySave(name, saved); };
     options.trap_light_like_wiiu = [] { return REXCVAR_GET(portal_trap_light) == "wiiu"; };
     options.sound_on_portal = [] {
@@ -1146,7 +1220,7 @@ void SettleUpdateFolder(std::filesystem::path& user_data_root, std::filesystem::
     if (!copy.ok) {
       g_data_folder_problem = "Could not copy your saves from " + Utf8Path(from) + " to " + Utf8Path(target) +
                               ", the title update's own folder (" + copy.error +
-                              ").\nFree some space or fix the folder's rights, then start the game again.";
+                              ").\nFree some space or allow writing to that folder, then start again.";
       g_shared_user_data_root = target;
       return;
     }
@@ -1346,7 +1420,9 @@ void InstallPortal(const std::filesystem::path& default_figures_dir) {
   // swap the active portal the same way. Registered once, here, at process lifetime -- never
   // unregistered, matching this project's existing "portal lives for the whole process" pattern.
   rex::cvar::RegisterChangeCallback(
-      "portal_mode", [](std::string_view, std::string_view new_value) { SwitchPortalMode(new_value); });
+      "portal_mode", [](std::string_view, std::string_view) {
+        if (!skylanders::SettingsMenuOpen()) skylanders::ApplyPortalMode();
+      });
 
   // Route the game's raw portal I/O here. Stays registered in every mode, including "none" (the
   // bridge then answers "device not connected"), so live portal_mode switches just work.
@@ -1385,19 +1461,29 @@ void FillGold(int slot, portal::FigureData& data) {
 
 }  // namespace
 
+namespace {
+
+// A figure read from its file and ready for the portal, with all that takes time behind it.
+struct ReadyFigure {
+  int slot = -1;
+  std::filesystem::path path;
+  std::string name;  // for the log
+  portal::FigureData data{}, in_file{};
+  bool unsaved = false;
+};
+
 // Each refusal says why in the log (the dev kit's live 'place' only said "could not place", 2026-12-05: three
-// different causes looked the same). The file's name only: players share their logs, and a full path has their name.
-bool PlaceFigureFromFile(int slot, const std::filesystem::path& path, bool share) {
-  const std::string name = Utf8Path(path.filename());
-  // One at a time: between Shared progress' change of the file and the figure on its slot nobody else puts it on.
-  static std::mutex placing;
-  std::lock_guard placing_lock(placing);
-  portal::SoftwarePortal* software = g_software_portal.load();
-  if (!software) {
-    REXLOG_WARN("Portal: '{}' not placed: the software portal isn't in use", name);
-    return false;
-  }
+// different causes looked the same). Never the file's name or path: players share their logs, and both can hold their own name.
+std::optional<ReadyFigure> MakeReady(portal::SoftwarePortal* software, int slot, const std::filesystem::path& path, bool share) {
+  const std::string name = portal::FigureLogName(path);
   auto figure = portal::LoadFigureFile(path);
+  // Saved by the game and refused by the file: that is the figure, not the older one in the file.
+  const auto unsaved = Saver().Unsaved(path);
+  if (unsaved) {
+    REXLOG_INFO("Portal: '{}' goes on as the game saved it last; its file hasn't taken that yet", name);
+    figure = unsaved;
+    share = false;  // works on the file
+  }
   if (!figure) {
     // Which of LoadFigureFile's refusals (review): no file, a folder, the wrong size, or a file of the right size it
     // couldn't read (another program holding it).
@@ -1416,24 +1502,81 @@ bool PlaceFigureFromFile(int slot, const std::filesystem::path& path, bool share
       why = "the file couldn't be read (another program may hold it)";
     }
     REXLOG_WARN("Portal: '{}' not placed: {}", name, why);
-    return false;
+    return std::nullopt;
   }
   if (RealPortalHoldsBack(portal::RealPortalBridge::UidOf(*figure))) {
     REXLOG_WARN("Portal: '{}' not placed: its toy stands on the real portal", name);
-    return false;
+    return std::nullopt;
   }
   if (share) {
     if (const auto shared = ShareBeforePlacing(path, software->FilesInUse())) figure = shared;
   }
+  const portal::FigureData in_file = *figure;
   if (REXCVAR_GET(cheat_full_gold)) FillGold(slot, *figure);
-  if (!software->PlaceFigure(slot, *figure, path)) {
-    REXLOG_WARN("Portal: '{}' not placed in slot {}: the same file is on another slot, or there is no slot {}", name,
-                slot, slot);
-    return false;
+  return ReadyFigure{slot, path, name, *figure, in_file, unsaved.has_value()};
+}
+
+}  // namespace
+
+std::vector<int> PlaceFiguresFromFiles(const std::vector<std::pair<int, std::filesystem::path>>& figures, bool share) {
+  // One at a time: between Shared progress' change of the file and the figure on its slot nobody else puts it on.
+  static std::mutex placing;
+  std::lock_guard placing_lock(placing);
+  portal::SoftwarePortal* software = g_software_portal.load();
+  if (!software) {
+    REXLOG_WARN("Portal: no figure placed: the software portal isn't in use");
+    return {};
   }
-  NoteEditedFigure(slot, portal::ReadEditedFigures(Utf8ToPath(REXCVAR_GET(portal_figures_dir)))
-                             .contains(portal::EditedFigureKey(*figure)));
-  return true;
+  std::vector<ReadyFigure> ready;
+  for (const auto& [slot, path] : figures) {
+    if (auto figure = MakeReady(software, slot, path, share)) ready.push_back(std::move(*figure));
+  }
+  // Nothing that takes time in between: a Swapper's halves have to reach the game together (SwapForceRecomp #92). Shared
+  // progress looks through the figures folder for each half; done half by half, the bottom one came 0.2 s after the top, and
+  // the game showed the two elements and then asked for a Skylander again.
+  std::vector<bool> on;
+  for (const ReadyFigure& figure : ready) on.push_back(software->PlaceFigure(figure.slot, figure.data, figure.path));
+  std::vector<int> placed;
+  for (size_t i = 0; i < ready.size(); ++i) {
+    const ReadyFigure& figure = ready[i];
+    if (!on[i]) {
+      REXLOG_WARN("Portal: '{}' not placed in slot {}: the same file is on another slot, or there is no slot {}", figure.name,
+                  figure.slot, figure.slot);
+      continue;
+    }
+    // After it: a file another slot saves into is refused above, and it is that one's.
+    if (!figure.unsaved) Saver().Loaded(figure.path, figure.in_file);
+    placed.push_back(figure.slot);
+  }
+  if (!placed.empty()) {
+    const auto edited = portal::ReadEditedFigures(Utf8ToPath(REXCVAR_GET(portal_figures_dir)));
+    for (size_t i = 0; i < ready.size(); ++i) {
+      if (on[i]) NoteEditedFigure(ready[i].slot, edited.contains(portal::EditedFigureKey(ready[i].data)));
+    }
+  }
+  return placed;
+}
+
+bool PlaceFigureFromFile(int slot, const std::filesystem::path& path, bool share) {
+  return !PlaceFiguresFromFiles({{slot, path}}, share).empty();
+}
+
+void SaveFigureFilesNow() { WorkOnFigureFiles(true); }
+
+void ApplyPortalMode() {
+  if (REXCVAR_GET(portal_mode) == g_running_mode) return;
+  static std::atomic<bool> waits{false};
+  if (waits.exchange(true)) return;  // chosen anew meanwhile: the one that waits takes the mode as it is then
+  // The menu's figures go with the portal they are on, so the game writes the gold and experience it still has for them first,
+  // up to 30 seconds' worth. Until then the old portal stays as it is. A toy on the real portal isn't asked for, as everywhere;
+  // what it was sent so far gets through in SwitchPortalMode.
+  AfterFigureSaves("the portal mode changes, every figure from the menu", [] {
+    waits.store(false);
+    const std::string mode = REXCVAR_GET(portal_mode);
+    if (mode == g_running_mode) return;
+    SaveFigureFilesNow();
+    SwitchPortalMode(mode);
+  });
 }
 
 void FinishRealToySaves(bool hurry) {

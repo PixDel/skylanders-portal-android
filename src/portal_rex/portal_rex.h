@@ -8,6 +8,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <rex/cvar.h>
 
@@ -85,10 +86,24 @@ std::filesystem::path SharedFiguresDir(const std::filesystem::path& user_data_ro
 // only lifted.
 bool PlaceFigureFromFile(int slot, const std::filesystem::path& path, bool share = true);
 
+// The same for several figures (slot, file) that belong together, a Swapper's halves: all are read and made ready first, then
+// they go on right after each other. Returns the slots that got theirs.
+std::vector<int> PlaceFiguresFromFiles(const std::vector<std::pair<int, std::filesystem::path>>& figures, bool share = true);
+
 // From any thread: whether saving a figure's changes back to `file` worked. The first failure since
 // the file last saved fine shows a message with the reason, so a file that can't be written doesn't
 // lose progress unnoticed (Core of Light #60, #298). Defined with the portal menu's messages.
 void NoteFigureSave(const std::filesystem::path& file, portal::SaveFailure failure);
+// From any thread: a second game or another program changed this figure's file while the game had the figure. Both states are kept
+// (portal/figure_saver.h); shows where. Defined with the portal menu's messages.
+void NoteFigureChangedElsewhere(const std::filesystem::path& file);
+// Closing the game: a save a figure's file didn't take gets a last try, and what was saved is on the disk.
+void SaveFigureFilesNow();
+
+// The settings menu closed: the portal mode chosen in it takes effect now, once. At every step through its choices the
+// real portal was closed and another one started. Nothing to do when the mode is the one that runs. With progress the game hasn't
+// written yet for a figure from the menu it takes effect when that is done, 2 seconds later as a rule and 10 at most.
+void ApplyPortalMode();
 // Whether this figure file's last save failed (then the next one doesn't wait for the file: the game stands meanwhile).
 bool FigureSaveFailing(const std::filesystem::path& file);
 

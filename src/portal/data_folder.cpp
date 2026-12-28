@@ -1,8 +1,14 @@
 #include "portal/data_folder.h"
 
+#include "portal/whole_file.h"
+
 #include <array>
+#include <chrono>
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
+#include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -52,6 +58,44 @@ fs::path DocumentsFolder() {
 #endif
   const char* home = std::getenv("HOME");
   return fs::path(home ? home : ".") / "Documents";
+}
+
+std::string XdgFolder(std::string_view dirs, std::string_view name, const std::string& home) {
+  const auto trimmed = [](std::string_view s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '/')) s.remove_suffix(1);
+    return s;
+  };
+  while (!dirs.empty()) {
+    const size_t end = dirs.find('\n');
+    std::string_view line = trimmed(dirs.substr(0, end));
+    dirs = end == std::string_view::npos ? std::string_view() : dirs.substr(end + 1);
+    if (!line.starts_with(name) || line.substr(name.size(), 1) != "=") continue;
+    line = line.substr(name.size() + 1);
+    if (line.size() < 2 || line.front() != '"' || line.back() != '"') return {};
+    line = trimmed(line.substr(1, line.size() - 2));
+    if (line.starts_with("$HOME/")) return home + std::string(line.substr(5));
+    return line.starts_with("/") ? std::string(line) : std::string();
+  }
+  return {};
+}
+
+fs::path PicturesFolder() {
+#ifdef _WIN32
+  return KnownFolder(FOLDERID_Pictures);
+#elif defined(__ANDROID__)
+  // The device's own Pictures folder, where the gallery looks.
+  const char* storage = std::getenv("EXTERNAL_STORAGE");
+  return fs::path(storage && *storage ? storage : "/sdcard") / "Pictures";
+#else
+  const char* home = std::getenv("HOME");
+  if (!home || !*home) return {};
+  const char* config = std::getenv("XDG_CONFIG_HOME");
+  std::ifstream in((config && *config ? fs::path(config) : fs::path(home) / ".config") / "user-dirs.dirs", std::ios::binary);
+  const std::string dirs{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+  if (const std::string own = XdgFolder(dirs, "XDG_PICTURES_DIR", home); !own.empty()) return fs::path(own);
+  return fs::path(home) / "Pictures";
+#endif
 }
 
 fs::path DefaultDataFolder() { return DocumentsFolder() / "Skylanders"; }
@@ -122,11 +166,9 @@ bool SetDataFolder(const fs::path& folder) {
     return !fs::exists(pointer, ec);
   }
   fs::create_directories(pointer.parent_path(), ec);
-  std::ofstream out(pointer, std::ios::binary | std::ios::trunc);
-  if (!out) return false;
-  // With a byte order mark: the launcher's uninstaller (Inno Setup) then reads it as UTF-8.
-  out << "\xEF\xBB\xBF" << Utf8(folder) << "\r\n";
-  return bool(out);
+  // With a byte order mark: the launcher's uninstaller (Inno Setup) then reads it as UTF-8. Never left empty: the games would look in
+  // the default folder and every save would seem gone.
+  return portal::WriteWholeFile(pointer, "\xEF\xBB\xBF" + Utf8(folder) + "\r\n");
 }
 
 bool IsGameFolderName(const fs::path& name) {
@@ -281,6 +323,11 @@ bool AllFilesThere(const fs::path& old_dir, const fs::path& new_dir) {
     if (it->path().filename() == kMovedNote) continue;
     const fs::path rel = fs::relative(it->path(), old_dir, file_ec);
     if (file_ec || !fs::exists(new_dir / rel, file_ec)) return false;
+    // A copy has the original's time or a later one; a FAT drive keeps it to 2 s only.
+    const fs::file_time_type old_time = fs::last_write_time(it->path(), file_ec);
+    if (file_ec) return false;
+    const fs::file_time_type new_time = fs::last_write_time(new_dir / rel, file_ec);
+    if (file_ec || old_time > new_time + std::chrono::seconds(3)) return false;
   }
   return !ec;
 }

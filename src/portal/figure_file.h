@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -45,6 +46,10 @@ struct SaveError {
 bool SaveFigureFileAtomic(const std::filesystem::path& path, const FigureData& data, SaveError* failure = nullptr,
                           int tries = 5, bool on_disk = false);
 
+// Waits until what was written to `path` is on the disk, for a file SaveFigureFileAtomic wrote without `on_disk`. Takes a while on
+// a hard disk: not on the game's thread. Another save can replace the file meanwhile.
+bool FlushFigureFile(const std::filesystem::path& path);
+
 // Whether a file's name makes it a figure file, any case: ".dump" (ours), ".sky" (RPCS3's, Dolphin's
 // and Cemu's virtual figures, the same 1 KB of toy data; Core of Light #88), ".bin" (a raw NFC
 // dump) or ".dmp" (dump tools' other name for the raw 1 KB; Core of Light Discussions #79). Core of
@@ -61,13 +66,18 @@ bool IsFigureFileName(const std::filesystem::path& path);
 // the figures folder on purpose: the portal menu reads every figure-sized file under it.
 inline constexpr int kFigureBackups = 10;
 std::filesystem::path FigureBackupDir(const std::filesystem::path& file, const std::filesystem::path& figures_dir);
+// The local date and time as the copies are named after, without an extension: "2026-11-02 15-04-05".
+std::string FigureBackupName();
 // Copies `file` as it is now into `backup_dir` as <name> (default: the local date and time,
 // "2026-11-02 15-04-05.dump") and deletes the oldest copies there beyond `keep`, never the new one: with a clock that
 // went back it sorts before the others. A negative `keep`: all stay. Returns the copy's path, or empty when `file` doesn't
 // exist or the copy failed. Never throws.
 std::filesystem::path BackUpFigureFile(const std::filesystem::path& file, const std::filesystem::path& backup_dir,
                                        int keep = kFigureBackups, std::string_view name = {});
-// The copies in `backup_dir`, newest first (their names sort by time): only *.dump files of exactly
+// Whether the copy `a` was made before `b`, by their file names: the time, then the number of one made in the same second
+// ("<time>.dump", "<time> (2).dump", ...). Compared as plain text the second would come before the first.
+bool OlderFigureBackup(const std::filesystem::path& a, const std::filesystem::path& b);
+// The copies in `backup_dir`, newest first (OlderFigureBackup): only *.dump files of exactly
 // kFigureSize bytes. Empty when the folder doesn't exist. Never throws.
 std::vector<std::filesystem::path> ListFigureBackups(const std::filesystem::path& backup_dir);
 // Puts the copy `backup` back as `file`: reads it first (false, nothing changed, if it isn't a

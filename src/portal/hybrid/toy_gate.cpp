@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <utility>
 
 #include "portal/figure_file.h"
 #include "portal/figure_info.h"
@@ -193,7 +194,10 @@ std::vector<ToyVerdict> ToyGate::Judge(const std::vector<RealToy>& toys, Clock::
     const SkylanderInfo* sky = FindSkylander(ReadFigureId(toy.data), ReadFigureVariant(toy.data));
     // A figure the catalog doesn't know, an item, a companion: as from the menu, no rule for it.
     if (!sky || rules_.extra(*sky)) {
-      verdicts.push_back({toy.real_slot, toy.placing, ToyAnswer::kIn});
+      std::string why;
+      const bool locked = sky && rules_.extra_locked && rules_.extra_locked(*sky, why);
+      verdicts.push_back({toy.real_slot, toy.placing, locked ? ToyAnswer::kOut : ToyAnswer::kIn});
+      if (locked && !std::exchange(seen_[toy.placing].told, true) && !why.empty()) rules_.say(*sky, why);
       continue;
     }
     const auto [it, fresh] = seen_.try_emplace(toy.placing);

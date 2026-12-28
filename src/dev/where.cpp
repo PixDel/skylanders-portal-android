@@ -30,6 +30,7 @@ constexpr auto kSettle = std::chrono::seconds(1);
 char g_text[2][160];
 std::atomic<int> g_current{-1};
 std::atomic<bool> g_has_player{false};  // HasPlayer
+void (*g_play_watcher)(float x, float y, float z) = nullptr;
 
 // The reporter's own (one thread).
 std::string g_level;
@@ -41,6 +42,8 @@ float g_line_x = 0, g_line_y = 0, g_line_z = 0;
 // The level alone, for CurrentLevel on other threads (written when it changes).
 std::mutex g_level_mutex;
 std::string g_level_shared;
+std::string g_level_named;  // the last one with a name (a load in between may have none)
+std::atomic<uint32_t> g_visits{0};  // LevelVisits
 
 // The level archives (WatchLevelArchives): the game's name for a path, the last one opened.
 std::string (*g_name_of)(std::string_view) = nullptr;
@@ -70,6 +73,10 @@ void ReportPlace(const std::string& level, bool has_player, float x, float y, fl
     std::lock_guard lock(g_level_mutex);
     g_level_shared = level.substr(0, level.find('('));
     while (!g_level_shared.empty() && g_level_shared.back() == ' ') g_level_shared.pop_back();
+    if (!g_level_shared.empty() && g_level_shared != g_level_named) {
+      g_level_named = g_level_shared;
+      ++g_visits;
+    }
   }
   const int next = g_current.load(std::memory_order_relaxed) == 0 ? 1 : 0;
   if (has_player) {
@@ -79,6 +86,7 @@ void ReportPlace(const std::string& level, bool has_player, float x, float y, fl
   }
   g_current.store(next, std::memory_order_release);
   g_has_player.store(has_player, std::memory_order_relaxed);
+  if (has_player && g_play_watcher) g_play_watcher(x, y, z);
   bool line = false;
   if (!g_level_logged) {
     line = has_player || now - g_level_since >= kNoPlayer;
@@ -106,6 +114,21 @@ std::string PlaceText() {
 std::string CurrentLevel() {
   std::lock_guard lock(g_level_mutex);
   return g_level_shared;
+}
+
+uint32_t LevelVisits() { return g_visits.load(std::memory_order_relaxed); }
+
+void LevelStartedAgain(const char* why) {
+  std::string level;
+  {
+    std::lock_guard lock(g_level_mutex);
+    level = g_level_named;
+  }
+  if (level.empty()) return;
+  g_level_logged = false;
+  g_level_since = Clock::now();
+  const uint32_t visit = ++g_visits;  // not in the log line: with the log off that isn't worked out
+  REXLOG_INFO("Level start: {} counts anew, {} (visit {})", level, why, visit);
 }
 
 bool HasPlayer() { return g_has_player.load(std::memory_order_relaxed); }
@@ -165,6 +188,8 @@ void ReportPlayerFrame(uint32_t who, float x, float y, float z, bool relative) {
   if (relative) level += " (on something; the position is relative to it)";
   ReportPlace(level, true, x, y, z);
 }
+
+void SetPlayWatcher(void (*watcher)(float x, float y, float z)) { g_play_watcher = watcher; }
 
 void LogPlace(const char* why) {
   const std::string text = PlaceText();

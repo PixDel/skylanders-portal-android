@@ -78,6 +78,18 @@ void KeepSkylanderOnWhileMenuOpen(bool keep);
 // the game runs.
 void PauseGameWhileMenuOpen(bool pause);
 
+// Who joins the run from the Soul Gem of `gem` (its own Skylander's catalog name) while Soul Gems bring random
+// Skylanders (run_rules.h GemsAreRandom), for the game's own message at a pickup: "" with the switch off, when nobody
+// joins, and until the first answer is there (asked for here, a moment later on the UI thread). Keeps the answer once
+// the gem is found. Any thread; cheap enough for every frame.
+std::string GemJoiner(std::string_view gem);
+
+// The game itself is about to tell the player who joins (Giants: the box of the pickup shows this name), so the menu
+// says nothing when that is who the gem brings. Called right before the gem reaches the run; any thread.
+// kGemBoxAnyone: it names whoever that is (Trap Team fills all its names in at once, before it is known which gem it was).
+inline constexpr std::string_view kGemBoxAnyone = "*";
+void GemBoxNames(std::string_view skylander);
+
 // The settings file the menu writes its options to (ReXApp's config path). Without it the options
 // last for this session only.
 void SetPortalMenuConfigPath(std::filesystem::path config_path);
@@ -97,6 +109,15 @@ void SetOlderSkylanderHint(OlderSkylanderHint hint);
 // Frees the menu's textures; call before the immediate drawer goes away (ReXApp::OnShutdown).
 // A window that is closed never comes here: closing.h.
 void ShutdownPortalMenu();
+
+// When the game closes (FinishBeforeClosing, closing.h): asks the game to write what the figures on the portal gained and
+// waits for it, at most 7 seconds (`hurry`: 3). Over at once with nothing to write. Not the toys on a real portal, as with the
+// menu: only the game's own rhythm writes them. A menu that holds the game lets it go for this. Any thread.
+void FinishFigureSaves(bool hurry);
+
+// Before all figures from the menu go at once while the game goes on (another portal mode): `then` on the UI thread once the
+// game has written what they gained, at once with nothing to write. `what`: whose, for the log. Any thread.
+void AfterFigureSaves(std::string what, std::function<void()> then);
 
 // A figure's picture.
 struct FigureImage {
@@ -250,7 +271,11 @@ void AutoOpenPortalMenuForCompanion(uint32_t user, portal::Element element);
 // numbers them; 0: any): the vehicles' tab opens on that terrain's row, on its first card of
 // `element` if one is asked for too (an elemental gate), e.g. at SuperChargers' "place a land
 // vehicle" or its "wrong vehicle type" screen. Callable from any thread.
+// When each player has their own (a race), the first one without a vehicle gets it instead of `user`.
 void AutoOpenPortalMenuForVehicle(uint32_t user, int terrain, portal::Element element);
+// While the game still asks: opens the menu for the next player without a vehicle, once the one asked before has theirs.
+// Does nothing while a menu is open. Callable from any thread, any number of times.
+void AskNextPlayerForVehicle(int terrain, portal::Element element);
 // The same request from its first moment, before its element or terrain is known (Trap Team's comes up to 1.2 s after
 // it): opens nothing yet, but a menu the player opens meanwhile leaves the Skylander on, presses nothing (the menu's
 // pause, PauseGameWhileMenuOpen, is Start and then B) and puts the chosen figure on at once instead of waiting up to
@@ -294,17 +319,21 @@ uint32_t WantedBackCount();
 
 // The game says a level was finished (its own signal, the level as dev/where.h names it): in a
 // Soul Gem run its first finish frees Skylanders (run_rules.h), and the player sees who. Any thread.
-void LevelFinished(std::string_view level);
+// `stars`: the stars the level has in the save now, one bit each, of `all_stars`; both 0: the game doesn't tell. A level
+// played again is told too, it may have a new one.
+void LevelFinished(std::string_view level, uint32_t stars = 0, uint32_t all_stars = 0);
 
 // For the settings menu's Problem melden (problem_note.h), UI thread: the game's picture as it is
 // now (the guest output, without the menus over it) as RGBA, false without one; the figures on the
-// emulated portal ("Chop Chop (player 1), ..."); and a short message at the top of the screen.
+// emulated portal ("Chop Chop (player 1), ..."); and a short message at the top of the screen. `edge`: right at the
+// screen's edge, for one that comes over the game's pause menu and would cover its heading.
 bool CaptureGamePicture(int& width, int& height, std::vector<uint8_t>& rgba);
 std::string PortalFiguresText();
-void ShowPortalToast(std::string text);
+void ShowPortalToast(std::string text, bool edge = false);
 // The same from any thread (a game hook's hint), in English or German as the menus are: the message goes to the UI
-// thread. Spyro's Adventure's "Player 3: press A to join" (Core of Light #183).
-void PostPortalToast(const char* en, const char* de, float seconds = 2.4f);
+// thread. Spyro's Adventure's "Player 3: press A to join" (Core of Light #183). `whole`: it stays its whole time, the
+// next message waits for it.
+void PostPortalToast(const char* en, const char* de, float seconds = 2.4f, bool whole = false);
 
 // For a game integration that knows when the game shows its portal error screen ("too many
 // Skylanders / items on the portal", a figure it can't read; `reason` is the game's own reason
@@ -317,6 +346,9 @@ void PostPortalToast(const char* en, const char* de, float seconds = 2.4f);
 // to take off) so nobody could join that way (kit run 2026-12-08, Spyro's Adventure).
 // Reason 100 is the library's own: a vehicle lies there and the game takes none now, so the vehicle is marked.
 void ShowPortalCheck(uint32_t reason);
+// SuperChargers: whether the game takes one vehicle for all its players now (its story, where one drives and the other
+// shoots) or one for each (a race). With one, any player's pick replaces it, as a trap's does. Any thread.
+void SetOneVehicleForAll(bool one);
 // How many players the game can have at once, for ShowPortalCheck: 2 (the default), 3 with Spyro's
 // Adventure's experimental third player. Any thread.
 void SetPortalCheckPlayers(int players);
@@ -334,8 +366,8 @@ void PortalScreenComing(uint32_t user);
 
 // The co-op guest's figure (network_figures.cpp), UI thread only. PlaceNetworkFigure puts it on a free slot for
 // `user` (one of `preferred` first, never another player's) and counts it as that player's: the slot, -1 when
-// none is free, -2 when it can't go on, -3 when the run's rules keep it off (as in the menu). TakeOffNetworkFigure
-// takes it off the slot and forgets whose it was.
+// none is free, -2 when it can't go on, -3 when the run's rules keep it off (as in the menu) or
+// the same toy is on already for another player. TakeOffNetworkFigure takes it off the slot and forgets whose it was.
 // `on_slot` hears the slot before the figure is there: the game's first write may come at once.
 int PlaceNetworkFigure(uint32_t user, const std::array<uint8_t, 1024>& data, const std::vector<int>& preferred,
                        const std::function<void(int)>& on_slot);

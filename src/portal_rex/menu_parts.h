@@ -17,8 +17,11 @@ namespace skylanders::menu_draw {
 std::string_view ElementWord(portal::Element element);
 // The game's symbol of the element.
 void DrawElementMark(ImDrawList* dl, ImVec2 c, float r, portal::Element element);
-// The game's coin.
+// The game's coin, for a Skylander's own gold.
 void DrawCoin(ImDrawList* dl, ImVec2 c, float r);
+// The symbol of a run's Light Shards (assets/light_shards.png); wherever the run's purse or a price from it is shown. `r` as
+// for the coin.
+void DrawShards(ImDrawList* dl, ImVec2 c, float r);
 // A figure's picture, cut to a circle; its element's symbol while there is none.
 void DrawRoundPicture(ImDrawList* dl, ImVec2 c, float r, const portal::SkylanderInfo* sky);
 

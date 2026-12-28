@@ -21,10 +21,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <io.h>
-#else
-#include <unistd.h>
 #endif
+
+#include "portal/flush_to_disk.h"
 
 namespace skylanders::portal {
 
@@ -44,16 +43,6 @@ bool DiskFull(int code) {
   return code == ERROR_DISK_FULL || code == ERROR_HANDLE_DISK_FULL || code == ERROR_DISK_QUOTA_EXCEEDED;
 #else
   return code == ENOSPC || code == EDQUOT;
-#endif
-}
-
-// What was written to `file` is on the disk, not only in the system's memory.
-bool FlushToDisk(std::FILE* file) {
-  if (std::fflush(file) != 0) return false;
-#ifdef _WIN32
-  return _commit(_fileno(file)) == 0;
-#else
-  return fsync(fileno(file)) == 0;
 #endif
 }
 
@@ -149,6 +138,23 @@ bool SaveFigureFileAtomic(const std::filesystem::path& path, const FigureData& d
   return fail(read_only ? SaveFailure::kReadOnly : SaveFailure::kInUse, ec.value());
 }
 
+bool FlushFigureFile(const std::filesystem::path& path) {
+#ifdef _WIN32
+  const HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return false;
+  const bool flushed = FlushFileBuffers(file) != 0;
+  CloseHandle(file);
+  return flushed;
+#else
+  std::FILE* file = std::fopen(path.c_str(), "rb+");
+  if (!file) return false;
+  const bool flushed = FlushToDisk(file);
+  std::fclose(file);
+  return flushed;
+#endif
+}
+
 namespace {
 
 // The extension in lower case, without the dot ("dump", "sky"); ASCII only, as the ones compared.
@@ -178,6 +184,38 @@ std::filesystem::path FigureBackupDir(const std::filesystem::path& file, const s
   return figures_dir.parent_path() / "Backups" / "Figures" / rel;
 }
 
+bool OlderFigureBackup(const std::filesystem::path& a, const std::filesystem::path& b) {
+  // The name without " (2)", and the 2; 1 for a name without a number.
+  const auto parts = [](const std::filesystem::path& path) {
+    std::u8string name = path.stem().u8string();
+    unsigned number = 1;
+    const size_t open = name.rfind(u8" (");
+    if (open != std::u8string::npos && name.back() == u8')') {
+      const std::u8string digits = name.substr(open + 2, name.size() - open - 3);
+      if (!digits.empty() && digits.size() < 9 && digits.find_first_not_of(u8"0123456789") == std::u8string::npos) {
+        number = 0;
+        for (const char8_t digit : digits) number = number * 10 + unsigned(digit - u8'0');
+        name.resize(open);
+      }
+    }
+    return std::pair(std::move(name), number);
+  };
+  return parts(a) < parts(b);
+}
+
+std::string FigureBackupName() {
+  const std::time_t now = std::time(nullptr);
+  std::tm local{};
+#ifdef _WIN32
+  localtime_s(&local, &now);
+#else
+  localtime_r(&now, &local);
+#endif
+  char text[40] = {};
+  std::strftime(text, sizeof(text), "%Y-%m-%d %H-%M-%S", &local);
+  return text;
+}
+
 std::filesystem::path BackUpFigureFile(const std::filesystem::path& file, const std::filesystem::path& backup_dir,
                                        int keep, std::string_view name) {
   std::error_code ec;
@@ -185,18 +223,7 @@ std::filesystem::path BackUpFigureFile(const std::filesystem::path& file, const 
   std::filesystem::create_directories(backup_dir, ec);
   if (ec) return {};
   std::string file_name(name);
-  if (file_name.empty()) {
-    const std::time_t now = std::time(nullptr);
-    std::tm local{};
-#ifdef _WIN32
-    localtime_s(&local, &now);
-#else
-    localtime_r(&now, &local);
-#endif
-    char text[40] = {};
-    std::strftime(text, sizeof(text), "%Y-%m-%d %H-%M-%S.dump", &local);
-    file_name = text;
-  }
+  if (file_name.empty()) file_name = FigureBackupName() + ".dump";
   std::filesystem::path copy = backup_dir / file_name;
   if (std::filesystem::exists(copy, ec)) {  // two within a second
     copy = UniqueFigurePath(backup_dir, std::string_view(file_name).substr(0, file_name.rfind('.')));
@@ -213,12 +240,12 @@ std::filesystem::path BackUpFigureFile(const std::filesystem::path& file, const 
     FlushToDisk(written);
     std::fclose(written);
   }
-  // The names sort by time; the oldest go first.
+  // The oldest go first.
   std::vector<std::filesystem::path> copies;
   for (std::filesystem::directory_iterator it(backup_dir, ec), end; !ec && it != end; it.increment(ec)) {
     if (it->path().extension() == ".dump" && it->path().filename() != copy.filename()) copies.push_back(it->path());
   }
-  std::sort(copies.begin(), copies.end());
+  std::sort(copies.begin(), copies.end(), OlderFigureBackup);
   for (size_t i = 0; keep >= 0 && i < copies.size() && copies.size() - i + 1 > static_cast<size_t>(keep); ++i) {
     std::error_code ignore;
     std::filesystem::remove(copies[i], ignore);
@@ -236,8 +263,7 @@ std::vector<std::filesystem::path> ListFigureBackups(const std::filesystem::path
     if (std::filesystem::file_size(path, size_ec) != kFigureSize || size_ec) continue;
     copies.push_back(path);
   }
-  // The names sort by time; the newest first.
-  std::sort(copies.begin(), copies.end(), [](const auto& a, const auto& b) { return b < a; });
+  std::sort(copies.begin(), copies.end(), [](const auto& a, const auto& b) { return OlderFigureBackup(b, a); });
   return copies;
 }
 

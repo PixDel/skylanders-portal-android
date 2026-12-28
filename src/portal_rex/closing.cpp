@@ -9,6 +9,8 @@
 #include "dev/input_script.h"
 #include "portal/finish_once.h"
 #include "portal_rex/no_healing.h"
+#include "portal_rex/photo_mode.h"
+#include "portal_rex/portal_menu.h"
 #include "portal_rex/portal_rex.h"
 #include "portal_rex/problem_note.h"
 #include "portal_rex/run_rules.h"
@@ -31,7 +33,7 @@ namespace {
 // The toy's save has its own limits in these (portal_rex.cpp kToySaveLimit, kToySaveLongest). Windows gives a program five
 // seconds when it shuts down.
 constexpr std::chrono::milliseconds kClosingLimit{8500}, kHurryLimit{4500};
-constexpr std::chrono::milliseconds kPicturesLimit{2000};
+constexpr std::chrono::milliseconds kPicturesLimit{2000}, kPhotosLimit{4000};  // a photo at 4x is packed for some seconds
 
 // For tests: `close` in an input script closes the window as the player does; `quit` is a sudden end, like a crash.
 struct CloseCommand {
@@ -61,10 +63,14 @@ void FinishBeforeClosing(const char* why, bool hurry) {
   static std::atomic<bool> said{false};
   const auto begin = std::chrono::steady_clock::now();
   const bool through = once.Run(
-      portal::ClosingWork{[hurry] { FinishRealToySaves(hurry); },
+      portal::ClosingWork{[hurry] { FinishRealToySaves(hurry); }, [hurry] {
+                            FinishFigureSaves(hurry);
+                            SaveFigureFilesNow();
+                          },
                           // The Game mode page may still be open; first, as it can turn No healing on.
                           [] {
                             run::KeepModePage();
+                            run::KeepRun();
                             run::KeepHealth();
                           },
                           &TurnRealPortalLightsOff},
@@ -73,10 +79,13 @@ void FinishBeforeClosing(const char* why, bool hurry) {
   if (!hurry && !FinishProblemPictures(kPicturesLimit)) {
     REXLOG_WARN("Closing ({}): a picture of the problem report was not finished in time", why);
   }
+  if (!hurry && !FinishPhotos(kPhotosLimit)) {
+    REXLOG_WARN("Closing ({}): a picture of the photo mode was not finished in time", why);
+  }
   if (said.exchange(true)) return;
   const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin);
   if (through) {
-    REXLOG_INFO("Closing ({}): the real portal and the health finished after {} ms", why, took.count());
+    REXLOG_INFO("Closing ({}): the figures, the real portal and the health finished after {} ms", why, took.count());
   } else {
     REXLOG_WARN("Closing ({}): not finished after {} ms, closing all the same", why, took.count());
   }

@@ -51,6 +51,7 @@ endif()
 # game that runs already on a data folder (FindDataFolderHolder). shared_files.cpp and what it needs: a figure the
 # launcher resets or replaces keeps out of the games' Shared progress (LeaveOutOfSharedProgress).
 set(SKYLANDERS_PORTAL_FIGURE_SOURCES
+    src/portal/whole_file.cpp
     src/portal/data_folder.cpp
     src/portal/edited_figures.cpp
     src/portal/figure_catalog.cpp
@@ -130,6 +131,7 @@ add_library(skylanders_portal_core STATIC
     src/portal/hybrid/toy_save.cpp
     src/portal/menu_favourites.cpp
     src/portal/mod_list.cpp
+    src/portal/mod_words.cpp
     src/portal/network_figures.cpp
     src/portal/guest_library.cpp
     src/portal/enlarge_picture.cpp
@@ -142,12 +144,17 @@ add_library(skylanders_portal_core STATIC
     src/portal/problem_report_text.cpp
     src/portal/prompt_icons.cpp
     src/portal/prompt_tables.cpp
+    src/portal/run_code.cpp
     src/portal/run_logic.cpp
+    src/portal/run_way_text.cpp
     src/portal/save_area.cpp
     src/portal/save_wait.cpp
+    src/portal/figure_saver.cpp
+    src/portal/whole_file.cpp
     src/portal/run_seller.cpp
     src/portal/shop_page.cpp
     src/portal/save_medals.cpp
+    src/portal/save_stars.cpp
     src/portal/settings_lines.cpp
     src/portal/shared_files.cpp
     src/portal/shared_progress.cpp
@@ -155,6 +162,9 @@ add_library(skylanders_portal_core STATIC
     src/portal/soul_gem_view.cpp
     src/portal/soul_gem_names.cpp
     src/portal/one_copy.cpp
+    src/portal/photo_camera.cpp
+    src/portal/photo_file.cpp
+    src/portal/photo_walls.cpp
     src/portal/player_columns.cpp
     src/portal/swap_wheel.cpp
     src/portal/tab_row.cpp
@@ -183,18 +193,25 @@ if(SKYLANDERS_PORTAL_TESTS)
     foreach(t portal_framing_test portal_claim_test portal_mode_test software_portal_test figure_file_test
               figure_catalog_test figure_crypto_test figure_stats_test audio_test xam_bridge_test
               trap_villain_test g726_test figure_info_test real_portal_bridge_test toy_save_test traffic_log_test
-              old_portal_light_test finish_once_test prompt_icons_test run_logic_test save_medals_test soul_gem_names_test mod_list_test
+              old_portal_light_test finish_once_test prompt_icons_test run_logic_test save_medals_test save_stars_test soul_gem_names_test mod_list_test
               vv_save_test vv_tracker_bits_test menu_favourites_test problem_report_test centred_picture_test case_path_test font_file_test
               soul_gem_cache_test soul_gem_view_test slot_saves_test player_ring_test script_numbers_test tab_row_test imaginator_picture_test
               player_columns_test twin_pads_test gone_pads_test data_folder_test one_copy_test network_figures_test guest_library_test network_pad_test
               settings_lines_test setting_look_test picture_preset_test swap_wheel_test screen_place_test object_toy_test
               health_ledger_test enlarge_picture_test toy_gate_test figure_wish_test toast_text_test figure_edit_test edited_figures_test shared_progress_test
-              shared_files_test shared_files_review_test run_seller_test shop_page_test soul_gem_frame_test older_hint_test save_wait_test)
+              shared_files_test shared_files_review_test run_seller_test run_code_test run_way_text_test shop_page_test soul_gem_frame_test older_hint_test gem_picture_test
+              photo_camera_test photo_file_test photo_gate_test photo_view_test photo_walls_test save_net_test save_wait_test figure_saver_test whole_file_test
+              late_news_test)
         add_executable(skylanders_${t} tests/${t}.cpp)
         target_include_directories(skylanders_${t} PRIVATE tests)
         target_link_libraries(skylanders_${t} PRIVATE skylanders_portal_core)
         add_test(NAME skylanders_${t} COMMAND skylanders_${t})
     endforeach()
+    # Where the player is needs the SDK for its log only: tests/stubs has that header, empty.
+    add_executable(skylanders_where_test tests/where_test.cpp src/dev/where.cpp)
+    target_include_directories(skylanders_where_test PRIVATE tests/stubs tests)
+    target_link_libraries(skylanders_where_test PRIVATE skylanders_portal_core)
+    add_test(NAME skylanders_where_test COMMAND skylanders_where_test)
     # Every case of the bridge and the portal test sits in main() with its own portal (16 figures of 1 KB and more each);
     # without optimization MSVC gives each scope its own stack space, more than Windows' default 1 MB together, and
     # the README's plain build stopped with a stack overflow. 8 MB, as Linux gives a main thread anyway.
@@ -253,6 +270,7 @@ if(TARGET rex::runtime)
         src/portal_rex/achievements_ui.cpp
         src/portal_rex/discord_presence.cpp
         src/portal_rex/input_pictures.cpp
+        src/portal_rex/photo_mode.cpp
         src/portal_rex/player_menu.cpp
         src/portal_rex/settings_file.cpp
         src/portal_rex/settings_menu.cpp
@@ -274,8 +292,10 @@ if(TARGET rex::runtime)
         src/portal_rex/run_seller.cpp
         src/portal_rex/run_shop.cpp
         src/portal_rex/run_shop_look.cpp
+        src/portal_rex/gem_mark.cpp
         src/portal_rex/no_healing.cpp
         src/portal_rex/shared_progress_play.cpp
+        src/portal_rex/save_net.cpp
         src/portal_rex/mods.cpp
         src/portal_rex/remapper_check.cpp
         src/portal/usb/usb_portal.cpp
@@ -300,7 +320,7 @@ if(TARGET rex::runtime)
     # The in-game menus' stone frame and the portal menu's button bar (morpheus284's art from Core of Light, CC BY 4.0;
     # assets/README.md) and the menus' own symbols, built into the program as bytes (menu_frame_png.inc and so on, included by
     # portal_menu.cpp); rewritten only when the picture changes.
-    foreach(_name menu_frame menu_bar menu_symbols setting_resolution)
+    foreach(_name menu_frame menu_bar menu_symbols setting_resolution light_shards)
         set(_png "${CMAKE_CURRENT_SOURCE_DIR}/assets/${_name}.png")
         file(READ "${_png}" _hex HEX)
         string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _bytes "${_hex}")
