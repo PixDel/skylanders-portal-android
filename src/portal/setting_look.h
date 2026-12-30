@@ -129,6 +129,7 @@ inline Look LookOf(std::string_view cvar, std::string_view english) {
       {"audio_channels", {kSpeaker, kSound}},
       {"show_fps", {kClock, kScreen}},
       {"debug_overlay_compact_stats", {kClock, kScreen}},
+      {"debug_overlay_position", {kClock, kScreen}},
       // Core of Light's own and the 3DS games' (no headings there).
       {"figures_only_mine", {kPerson, kNoHeading}},
       {"figures_marks", {kStar, kNoHeading}},

@@ -1598,12 +1598,28 @@ en: Graphics
 nl: Grafisch
 en: Show FPS
 nl: FPS tonen
-en: Shows the game's frame rate in the top left corner. F3 switches it in the game too.
-nl: Toont de framerate van het spel linksboven in beeld. F3 zet dit ook in het spel aan en uit.
+en: Shows the game's frame rate on the screen. F3 switches it in the game too.
+nl: Toont de framerate van het spel op het scherm. F3 zet dit ook in het spel aan en uit.
 en: Show FPS details
 nl: FPS-details tonen
 en: Under the frame rate: the lowest, average and highest of the last five seconds.
 nl: Onder de framerate: de laagste, gemiddelde en hoogste van de laatste vijf seconden.
+en: FPS position
+nl: FPS-positie
+en: Where the frame rate is on the screen.
+nl: Waar de framerate op het scherm staat.
+en: Top left
+nl: Linksboven
+en: Top middle
+nl: Middenboven
+en: Top right
+nl: Rechtsboven
+en: Bottom left
+nl: Linksonder
+en: Bottom middle
+nl: Middenonder
+en: Bottom right
+nl: Rechtsonder
 en: Volume
 nl: Volume
 en: How loud the game is. You hear the change right away.

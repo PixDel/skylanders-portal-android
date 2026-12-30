@@ -1638,12 +1638,28 @@ en: Graphics
 sv: Grafik
 en: Show FPS
 sv: Visa FPS
-en: Shows the game's frame rate in the top left corner. F3 switches it in the game too.
-sv: Visar spelets bildfrekvens uppe till vänster. F3 slår på och av den även i spelet.
+en: Shows the game's frame rate on the screen. F3 switches it in the game too.
+sv: Visar spelets bildfrekvens på skärmen. F3 slår på och av den även i spelet.
 en: Show FPS details
 sv: Visa FPS-detaljer
 en: Under the frame rate: the lowest, average and highest of the last five seconds.
 sv: Under bildfrekvensen: den lägsta, genomsnittliga och högsta under de senaste fem sekunderna.
+en: FPS position
+sv: FPS-placering
+en: Where the frame rate is on the screen.
+sv: Var på skärmen bildfrekvensen står.
+en: Top left
+sv: Uppe till vänster
+en: Top middle
+sv: Uppe i mitten
+en: Top right
+sv: Uppe till höger
+en: Bottom left
+sv: Nere till vänster
+en: Bottom middle
+sv: Nere i mitten
+en: Bottom right
+sv: Nere till höger
 en: Volume
 sv: Volym
 en: How loud the game is. You hear the change right away.

@@ -63,7 +63,7 @@
 // start and while the row changes.
 REXCVAR_DEFINE_INT32(game_volume, 100, "Audio", "The game's volume, 0-100 %").range(0, 100);
 // The SDK's frame rate window (its debug overlay, F3) open from the start (Core of Light #28).
-REXCVAR_DEFINE_BOOL(show_fps, false, "UI", "Shows the game's frame rate in the top left corner (F3 switches it too)");
+REXCVAR_DEFINE_BOOL(show_fps, false, "UI", "Shows the game's frame rate on the screen (F3 switches it too)");
 
 namespace {
 
@@ -2126,8 +2126,8 @@ void AddFrameRateDisplay(SettingsPage& page) {
   fps.cvar = "show_fps";
   fps.en = "Show FPS";
   fps.de = "FPS anzeigen";
-  fps.help_en = "Shows the game's frame rate in the top left corner. F3 switches it in the game too.";
-  fps.help_de = "Zeigt oben links die Bildrate des Spiels. F3 schaltet sie im Spiel auch um.";
+  fps.help_en = "Shows the game's frame rate on the screen. F3 switches it in the game too.";
+  fps.help_de = "Zeigt die Bildrate des Spiels auf dem Bildschirm. F3 schaltet sie im Spiel auch um.";
   page.settings.push_back(std::move(fps));
   // Min / avg / max under it (the SDK's debug_overlay_compact_stats, rexglue-sdk feat/overlay-fps-stats; a speedrunner's
   // wish, Core of Light #175). With an SDK without that cvar the row isn't shown.
@@ -2139,6 +2139,23 @@ void AddFrameRateDisplay(SettingsPage& page) {
     fps_stats.help_en = "Under the frame rate: the lowest, average and highest of the last five seconds.";
     fps_stats.help_de = "Unter der Bildrate: die niedrigste, mittlere und h\xC3\xB6" "chste der letzten f\xC3\xBC" "nf Sekunden.";
     page.settings.push_back(std::move(fps_stats));
+  }
+  // Where it is (the SDK's debug_overlay_position); with an SDK without that cvar the row isn't shown.
+  if (rex::cvar::GetFlagInfo("debug_overlay_position")) {
+    Setting place;
+    place.cvar = "debug_overlay_position";
+    place.enabled_by = "show_fps";
+    place.en = "FPS position";
+    place.de = "FPS-Position";
+    place.help_en = "Where the frame rate is on the screen.";
+    place.help_de = "Wo die Bildrate auf dem Bildschirm steht.";
+    place.options = {{"top_left", "Top left", "Oben links"},
+                     {"top", "Top middle", "Oben Mitte"},
+                     {"top_right", "Top right", "Oben rechts"},
+                     {"bottom_left", "Bottom left", "Unten links"},
+                     {"bottom", "Bottom middle", "Unten Mitte"},
+                     {"bottom_right", "Bottom right", "Unten rechts"}};
+    page.settings.push_back(std::move(place));
   }
 }
 

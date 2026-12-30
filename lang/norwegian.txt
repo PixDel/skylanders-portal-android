@@ -1638,12 +1638,28 @@ en: Graphics
 no: Grafikk
 en: Show FPS
 no: Vis FPS
-en: Shows the game's frame rate in the top left corner. F3 switches it in the game too.
-no: Viser bildefrekvensen til spillet øverst til venstre. F3 slår den også på og av i spillet.
+en: Shows the game's frame rate on the screen. F3 switches it in the game too.
+no: Viser bildefrekvensen til spillet på skjermen. F3 slår den også på og av i spillet.
 en: Show FPS details
 no: Vis FPS-detaljer
 en: Under the frame rate: the lowest, average and highest of the last five seconds.
 no: Under bildefrekvensen: den laveste, gjennomsnittlige og høyeste de siste fem sekundene.
+en: FPS position
+no: FPS-plassering
+en: Where the frame rate is on the screen.
+no: Hvor på skjermen bildefrekvensen står.
+en: Top left
+no: Øverst til venstre
+en: Top middle
+no: Øverst i midten
+en: Top right
+no: Øverst til høyre
+en: Bottom left
+no: Nederst til venstre
+en: Bottom middle
+no: Nederst i midten
+en: Bottom right
+no: Nederst til høyre
 en: Volume
 no: Volum
 en: How loud the game is. You hear the change right away.

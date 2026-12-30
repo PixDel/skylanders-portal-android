@@ -1638,12 +1638,28 @@ en: Graphics
 pl: Grafika
 en: Show FPS
 pl: Pokaż FPS
-en: Shows the game's frame rate in the top left corner. F3 switches it in the game too.
-pl: Pokazuje liczbę klatek na sekundę w lewym górnym rogu. W grze włącza to i wyłącza też F3.
+en: Shows the game's frame rate on the screen. F3 switches it in the game too.
+pl: Pokazuje na ekranie liczbę klatek na sekundę. W grze włącza to i wyłącza też F3.
 en: Show FPS details
 pl: Pokaż szczegóły FPS
 en: Under the frame rate: the lowest, average and highest of the last five seconds.
 pl: Pod liczbą klatek: najniższa, średnia i najwyższa z ostatnich pięciu sekund.
+en: FPS position
+pl: Położenie FPS
+en: Where the frame rate is on the screen.
+pl: Miejsce na ekranie, w którym widać liczbę klatek na sekundę.
+en: Top left
+pl: U góry po lewej
+en: Top middle
+pl: U góry na środku
+en: Top right
+pl: U góry po prawej
+en: Bottom left
+pl: Na dole po lewej
+en: Bottom middle
+pl: Na dole na środku
+en: Bottom right
+pl: Na dole po prawej
 en: Volume
 pl: Głośność
 en: How loud the game is. You hear the change right away.

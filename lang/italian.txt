@@ -1598,12 +1598,28 @@ en: Graphics
 it: Grafica
 en: Show FPS
 it: Mostra gli FPS
-en: Shows the game's frame rate in the top left corner. F3 switches it in the game too.
-it: Mostra i fotogrammi al secondo del gioco nell'angolo in alto a sinistra. F3 li attiva e disattiva anche nel gioco.
+en: Shows the game's frame rate on the screen. F3 switches it in the game too.
+it: Mostra i fotogrammi al secondo del gioco sullo schermo. F3 li attiva e disattiva anche nel gioco.
 en: Show FPS details
 it: Mostra i dettagli degli FPS
 en: Under the frame rate: the lowest, average and highest of the last five seconds.
 it: Sotto gli FPS: il minimo, la media e il massimo degli ultimi cinque secondi.
+en: FPS position
+it: Posizione degli FPS
+en: Where the frame rate is on the screen.
+it: Dove compaiono i fotogrammi al secondo sullo schermo.
+en: Top left
+it: In alto a sinistra
+en: Top middle
+it: In alto al centro
+en: Top right
+it: In alto a destra
+en: Bottom left
+it: In basso a sinistra
+en: Bottom middle
+it: In basso al centro
+en: Bottom right
+it: In basso a destra
 en: Volume
 it: Volume
 en: How loud the game is. You hear the change right away.

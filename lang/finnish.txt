@@ -1638,12 +1638,28 @@ en: Graphics
 fi: Grafiikka
 en: Show FPS
 fi: Näytä FPS
-en: Shows the game's frame rate in the top left corner. F3 switches it in the game too.
-fi: Näyttää pelin kuvataajuuden vasemmassa yläkulmassa. F3 vaihtaa sen myös pelissä.
+en: Shows the game's frame rate on the screen. F3 switches it in the game too.
+fi: Näyttää pelin kuvataajuuden näytöllä. F3 vaihtaa sen myös pelissä.
 en: Show FPS details
 fi: Näytä FPS-tiedot
 en: Under the frame rate: the lowest, average and highest of the last five seconds.
 fi: Kuvataajuuden alla: viiden viime sekunnin pienin, keskimääräinen ja suurin.
+en: FPS position
+fi: FPS:n paikka
+en: Where the frame rate is on the screen.
+fi: Missä kohdassa näyttöä kuvataajuus on.
+en: Top left
+fi: Ylhäällä vasemmalla
+en: Top middle
+fi: Ylhäällä keskellä
+en: Top right
+fi: Ylhäällä oikealla
+en: Bottom left
+fi: Alhaalla vasemmalla
+en: Bottom middle
+fi: Alhaalla keskellä
+en: Bottom right
+fi: Alhaalla oikealla
 en: Volume
 fi: Äänenvoimakkuus
 en: How loud the game is. You hear the change right away.
