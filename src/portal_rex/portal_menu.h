@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <string>
@@ -53,8 +54,9 @@ REXCVAR_DECLARE(int32_t, portal_menu_open_delay_ms);
 
 namespace skylanders {
 
-// Asking for real figures (portal/figure_wish.h, portal_figure_wishes): off everywhere until it is tested in the games.
-inline constexpr bool kFigureWishesOffered = false;
+// Asking for real figures (portal/figure_wish.h): whether the menu offers it at all. The setting portal_figure_wishes, off by
+// default, turns it on.
+inline constexpr bool kFigureWishesOffered = true;
 
 // Adds the fonts the menu draws with (Segoe UI Black/Bold where available). Call from
 // ReXApp::OnConfigureFonts; without it the menu falls back to the default font.
@@ -105,6 +107,10 @@ struct OlderSkylanderHint {
   std::string wanted;         // the setting that keeps the hint, turned off by the menu
 };
 void SetOlderSkylanderHint(OlderSkylanderHint hint);
+
+// Imaginators without its title update 1.1.0: the menu says at the chests that can't open there (portal/figure_info.h
+// NeedsTitleUpdate) what they need, on the figure's panel and once more when one goes on. Set once, before the game runs.
+void SetTitleUpdateMissing(bool missing);
 
 // Frees the menu's textures; call before the immediate drawer goes away (ReXApp::OnShutdown).
 // A window that is closed never comes here: closing.h.
@@ -328,12 +334,21 @@ void LevelFinished(std::string_view level, uint32_t stars = 0, uint32_t all_star
 // emulated portal ("Chop Chop (player 1), ..."); and a short message at the top of the screen. `edge`: right at the
 // screen's edge, for one that comes over the game's pause menu and would cover its heading.
 bool CaptureGamePicture(int& width, int& height, std::vector<uint8_t>& rgba);
+// The same picture small and without waiting for the graphics card, from one thread of its own (last_seconds.cpp): Start asks for
+// a copy, at most `max_width` wide, Take gives it once the card is done, some frames later, and false until then. Start does
+// nothing while the one before is still there to be taken. HasSmallGamePictures: whether this SDK can do it.
+bool HasSmallGamePictures();
+bool StartSmallGamePicture(int max_width);
+bool TakeSmallGamePicture(int& width, int& height, std::vector<uint8_t>& rgba);
 std::string PortalFiguresText();
 void ShowPortalToast(std::string text, bool edge = false);
 // The same from any thread (a game hook's hint), in English or German as the menus are: the message goes to the UI
 // thread. Spyro's Adventure's "Player 3: press A to join" (Core of Light #183). `whole`: it stays its whole time, the
 // next message waits for it.
 void PostPortalToast(const char* en, const char* de, float seconds = 2.4f, bool whole = false);
+// With values: each "{}" of the text is the next of `values`. The text is looked up before they are in it, so it has a
+// translation (portal/texts.h), which one put together with fmt::format can't have.
+void PostPortalToast(const char* en, const char* de, std::initializer_list<std::string> values, float seconds = 2.4f);
 
 // For a game integration that knows when the game shows its portal error screen ("too many
 // Skylanders / items on the portal", a figure it can't read; `reason` is the game's own reason
@@ -378,6 +393,11 @@ bool HostSkylanderOn();
 // player has none on (GuestPlaceOfUser), else `user`. Nothing while that player's portal menu is open: their Skylander may
 // be in hand and come back. UI thread only.
 std::optional<uint32_t> NetworkFigurePlayer(uint32_t user);
+// The running game's name in the catalog (portal_menu_games), empty when none is set. Any thread.
+std::string MenuGame();
+// Whether a figure is a whole Skylander, as the Recent lists have them: no half of a Swapper, no item, trap, vehicle or
+// sidekick. UI thread only.
+bool IsWholeSkylander(uint16_t id, uint16_t variant);
 // Runs `fn` on the UI thread (false before RegisterPortalMenu). Any thread.
 bool CallInMenuThread(std::function<void()> fn);
 

@@ -43,8 +43,8 @@ PageState State(ModeValues values, std::string_view game = "Spyro's Adventure") 
 const ModeValues kGemRun = Values({"run_soul_gems"}), kNuz = Values({"run_nuzlocke"});
 
 using enum PageRow;
-constexpr PageRow kRules[] = {kWay, kGemRandom, kGemFinish, kLevelRandom, kPick, kStarsMore, kRedraw, kShop, kShopEvery, kStarShards, kShopMissed, kSeller, kItemsLocked, kPacks, kFallHere, kSecondChance,
-                              kVersionsApart, kTeamSize, kNoHealing};
+constexpr PageRow kRuleRows[] = {kWay, kGemRandom, kGemFinish, kLevelRandom, kPick, kStarsMore, kRedraw, kShop, kShopEvery, kStarShards, kShopMissed, kSeller, kItemsLocked, kPacks, kFallHere, kSecondChance,
+                              kVersionsApart, kTeamSize, kNoHealing, kGatesOpen};
 constexpr PageRow kGroups[] = {kNewSkylanders, kShardsAndShop, kLockedAtFirst, kWhenOneFalls, kExtraRules};
 
 using Rows = std::vector<PageRow>;
@@ -55,6 +55,11 @@ void TestFirstPage() {
   ModeValues challenge = ChangeMode(Values(), Mode::kChallenge);
   CHECK((FirstPage(challenge, now) == Rows{kMode, kTeamSize, kRunCode}));
   CHECK((FirstPage(challenge, {.no_healing = true}) == Rows{kMode, kExtraRules, kRunCode}));
+  // The gates: in a Challenge and in every run, where the game can open them.
+  CHECK((GroupRows(kExtraRules, challenge, {.gates = true}) == Rows{kTeamSize, kGatesOpen}));
+  CHECK((GroupRows(kExtraRules, kGemRun, {.gates = true}) == Rows{kTeamSize, kGatesOpen}));
+  CHECK((GroupRows(kExtraRules, kNuz, {.no_healing = true, .gates = true}) == Rows{kTeamSize, kNoHealing, kGatesOpen}));
+  CHECK((GroupRows(kExtraRules, kNuz, now) == Rows{kTeamSize}) && GroupRows(kExtraRules, Values(), {.gates = true}).empty());
   // A group with one row left is that row.
   CHECK((FirstPage(kGemRun, now) == Rows{kMode, kNewSkylanders, kShardsAndShop, kLockedAtFirst, kTeamSize, kRunCode, kNewRun}));
   CHECK((FirstPage(kNuz, now) == Rows{kMode, kNewSkylanders, kShardsAndShop, kLockedAtFirst, kWhenOneFalls, kTeamSize, kRunCode, kNewRun}));
@@ -79,11 +84,55 @@ void TestFirstPage() {
   CHECK((GroupRows(kNewSkylanders, kNuz, {.stars = true}) == Rows{kWay, kLevelRandom, kPick, kStarsMore, kRedraw}));
 }
 
+// The page while a run goes, and the one of a new run.
+void TestStages() {
+  const Offers now, all{true, true, true, true};
+  const ModeValues shop = Values({"run_soul_gems", "run_shop"});
+  CHECK((FirstPage(kGemRun, now, Stage::kFixed) == Rows{kMode, kRules, kRunCode, kNewRun}));
+  CHECK((FirstPage(shop, now, Stage::kFixed) == Rows{kMode, kOpenShop, kRules, kRunCode, kNewRun}));
+  // The seller is another way to the shop, no rule.
+  CHECK((FirstPage(shop, all, Stage::kFixed) == Rows{kMode, kOpenShop, kSeller, kRules, kRunCode, kNewRun}));
+  for (const ModeValues& values : {kGemRun, shop, kNuz, Values({"run_nuzlocke", "run_nuzlocke_gems", "run_shop"})}) {
+    // The list has every rule there is on the open page, each once.
+    Rows open;
+    for (const PageRow group : kGroups) {
+      for (const PageRow row : GroupRows(group, values, all)) {
+        if (row != kSeller) open.push_back(row);
+      }
+    }
+    CHECK(GroupRows(kRules, values, all) == open);
+    PageState state = State(values);
+    for (const PageRow row : open) CHECK(!RowFixed(row, state));
+    state.stage = Stage::kFixed;
+    for (const PageRow row : open) CHECK(RowFixed(row, state));
+    for (const PageRow row : {kMode, kOpenShop, kSeller, kRules, kRunCode, kNewRun}) CHECK(!RowFixed(row, state));
+    state.stage = Stage::kSetup;
+    for (const PageRow row : open) CHECK(!RowFixed(row, state));
+    // A new run: the same groups, no mode and no shop, Start at the end.
+    Rows setup = FirstPage(values, all, Stage::kSetup), page = FirstPage(values, all);
+    CHECK(setup.back() == kStartRun && page.back() == kNewRun);
+    std::erase_if(page, [](PageRow row) { return row == kMode || row == kOpenShop || row == kNewRun; });
+    setup.pop_back();
+    CHECK(setup == page);
+  }
+
+  PageState state = State(kNuz);
+  state.stage = Stage::kFixed;
+  state.run.begun = state.run.goes = state.run.first_taken = true;
+  CHECK(RowInfo(kMode, state, false) == kNuzlockeInfo.In(false));  // the numbers stand in the row
+  CHECK(!Has(RowInfo(kRedraw, state, false), "next run"));
+  // Nothing brings anybody: only a new run changes that.
+  Set(state.values, "run_level_random", "false");
+  for (const bool german : {false, true}) CHECK(Letters(ModeHint(state)->In(german)) <= 50);
+  CHECK(Has(ModeHint(state)->In(false), "new run") && !Has(ModeHint(state)->In(false), "turn on"));
+  CHECK(std::string(kFixed.In(false)) == "Fixed until you start a new run.");
+}
+
 // Every row has a name, a setting that exists where it needs one, and a text that fits, in both languages and every mode.
 void TestEveryRow() {
-  std::vector<PageRow> rows(std::begin(kRules), std::end(kRules));
+  std::vector<PageRow> rows(std::begin(kRuleRows), std::end(kRuleRows));
   rows.insert(rows.end(), std::begin(kGroups), std::end(kGroups));
-  rows.insert(rows.end(), {kMode, kOpenShop, kRunCode, kNewRun});
+  rows.insert(rows.end(), {kMode, kOpenShop, kRunCode, kNewRun, kRules, kStartRun});
   for (const PageRow row : rows) {
     const RowKind kind = KindOf(row);
     const bool setting = kind == RowKind::kSwitch || kind == RowKind::kSteps;
@@ -97,7 +146,7 @@ void TestEveryRow() {
           CHECK(!RowLabel(row, values, german).empty());
           const std::string info = RowInfo(row, state, german);
           CHECK(!info.empty() && !Has(info, "%") && !Has(info, "\xE2\x80\x94"));
-          CHECK(Letters(info) <= (row == kGemRandom ? 220 : row == kTeamSize ? 60 : 50));
+          CHECK(Letters(info) <= (row == kGemRandom ? 220 : row == kGatesOpen ? 110 : row == kTeamSize ? 60 : 50));
           CHECK(setting || kind == RowKind::kGroup ? !RowValue(row, values, german).empty() : RowValue(row, values, german).empty());
         }
         if (row != kTeamSize) continue;
@@ -127,13 +176,11 @@ void TestInfos() {
   CHECK(RowInfo(kPick, gem_picks, false) == "You choose who joins");
   CHECK(Has(RowInfo(kPick, State(Values({"run_soul_gems", "run_shop"})), true), "Lichtsplitter"));
 
-  // The way: the run under way keeps its own.
+  // The way.
   PageState way = State(kNuz);
   CHECK(RowInfo(kWay, way, false) == "Levels bring them, Soul Gems don't");
-  way.run.begun = way.run.gems = true;
-  CHECK(RowInfo(kWay, way, false) == kNextRun.In(false));
-  CHECK(RowInfo(kLevelRandom, way, false) == "New levels bring those without a Soul Gem");
   Set(way.values, "run_nuzlocke_gems", "true");
+  CHECK(RowInfo(kLevelRandom, way, false) == "New levels bring those without a Soul Gem");
   CHECK(RowInfo(kWay, way, false) == "Soul Gems bring theirs, new levels the others");
   CHECK(RowValue(kWay, way.values, false) == "Soul Gems");
 
@@ -234,6 +281,11 @@ void TestGroupsInShort() {
   const std::string rules = RulesText(extra, false);
   CHECK(Has(rules, "New ones by: Finished levels\n") && rules.ends_with("Different Skylanders per level: at most 3\nNo healing: On"));
   CHECK(!Has(rules, "Soul Gem: ") && RulesText(Values(), false).empty());
+  CHECK(!Has(rules, "Elemental Gates"));
+  Set(extra, "run_gates_open", "true");
+  CHECK(RulesText(extra, false).ends_with("\nElemental Gates open for everyone: On"));
+  CHECK(RowValue(kExtraRules, extra, false) == "At most 3, no healing, gates open");
+  CHECK(Has(RowInfo(kGatesOpen, State(kNuz, "Trap Team"), false), "Trap Masters") && !Has(RowInfo(kGatesOpen, State(kNuz), false), "Trap"));
 }
 
 void TestMessages() {
@@ -292,6 +344,7 @@ void TestMessages() {
 
 int main() {
   TestFirstPage();
+  TestStages();
   TestEveryRow();
   TestInfos();
   TestHowItStands();

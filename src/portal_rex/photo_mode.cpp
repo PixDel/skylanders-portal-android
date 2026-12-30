@@ -35,6 +35,7 @@
 #include "portal/data_folder.h"
 #include "portal/photo_file.h"
 #include "portal/photo_gate.h"
+#include "portal/texts.h"
 #include "portal_rex/discord_presence.h"
 #include "portal_rex/menu_draw.h"
 #include "portal_rex/network_pad.h"
@@ -53,13 +54,17 @@ REXCVAR_DEFINE_DOUBLE(photo_mode_range, 60.0, "Game",
                       "Photo mode: how far the camera may fly from what it looks at when the mode opens (higher: farther)")
     .range(10.0, 500.0);
 
+// Empty on purpose (the owner, 2026-12-28): a combination is there for who wants one, the row in the settings menu for the rest.
+REXCVAR_DEFINE_STRING(photo_mode_buttons, "", "Input",
+                      "Controller buttons that open the photo mode; same format as portal_menu_open_buttons, empty for none");
+
 namespace skylanders {
 namespace {
 
 using namespace menu_draw;
 using Clock = std::chrono::steady_clock;
 
-const char* Tr(const char* en, const char* de) { return GermanText() ? de : en; }
+const char* Tr(const char* en, const char* de) { return texts::Pick(GermanText(), en, de); }
 
 constexpr float kDeadzone = 0.18f;
 constexpr float kMouseRadians = 0.0022f;  // a pixel of the mouse
@@ -117,6 +122,7 @@ const char* NotHereText() { return Tr("The photo mode doesn't work here", "Der F
 struct Outcome {
   const char *en, *de;
 };
+// texts: Outcome
 constexpr Outcome kFailed{"The picture couldn't be saved", "Das Bild konnte nicht gespeichert werden"};
 constexpr Outcome kSaved{"Picture saved", "Bild gespeichert"};
 constexpr Outcome kSavedAside{"Picture saved in the game's data folder", "Bild im Datenordner des Spiels gespeichert"};
@@ -560,6 +566,10 @@ void RegisterPhotoMode(rex::ui::ImGuiDrawer* drawer, rex::ui::WindowedAppContext
   g_app_context = app_context;
   g_window = window;
   g_game = std::move(game);
+  menu_input::SetButtonEntries(menu_input::ButtonAction::kPhotoMode, [] { return REXCVAR_GET(photo_mode_buttons); });
+  menu_input::SetButtonHandler(menu_input::ButtonAction::kPhotoMode, [](rex::input::DeviceId, uint32_t) {
+    if (g_app_context) g_app_context->CallInUIThreadDeferred(OpenPhotoMode);
+  });
   rex::ui::RegisterBind("bind_photo_mode", "F1", "Open or leave the photo mode (the game stands still, the camera flies)",
                         [] {
                           // The binds also get the key's repeats: held down, F1 opened and closed it over and over.
@@ -600,15 +610,27 @@ Setting PhotoModeSetting() {
   s.de = "Fotomodus";
   s.help_en =
       "The game stands still for everyone and the camera flies freely, for a picture or just to look around. F1 on the "
-      "keyboard opens it too. The pictures are in your Pictures folder, under Skylanders.\n"
+      "keyboard opens it too, and a button combination if you choose one on the Controls page. The pictures are in your Pictures folder, under Skylanders.\n"
       "\n"
       "Not while you play together online.";
   s.help_de =
       "Das Spiel bleibt f\xC3\xBCr alle stehen und die Kamera fliegt frei, f\xC3\xBCr ein Foto oder nur zum Umsehen. "
-      "Auf der Tastatur \xC3\xB6" "ffnet ihn auch F1. Die Fotos liegen in deinem Bilder-Ordner unter Skylanders.\n"
+      "Auf der Tastatur \xC3\xB6" "ffnet ihn auch F1, am Controller eine Tastenkombination, wenn du auf der Seite Steuerung eine w\xC3\xA4hlst. Die Fotos liegen in deinem Bilder-Ordner unter Skylanders.\n"
       "\n"
       "Nicht, w\xC3\xA4hrend ihr online zusammen spielt.";
   s.action = [] { OpenPhotoMode(); };
+  return s;
+}
+
+Setting PhotoModeButtonsSetting() {
+  Setting s{"photo_mode_buttons", "Photo mode", "Fotomodus",
+            "Opens the photo mode with the controller (keyboard: F1). Without a combination it has a row of its own in this menu, also called Photo mode.",
+            "\xC3\x96" "ffnet den Fotomodus mit dem Controller (Tastatur: F1). Ohne Kombination hat er in diesem "
+            "Men\xC3\xBC eine eigene Zeile, sie hei\xC3\x9Ft auch Fotomodus.",
+            {{"", "Off", "Aus"},
+             {"back+rs", "Back+R3 (press the right stick)", "Back+R3 (rechten Stick dr\xC3\xBC" "cken)"},
+             {"back+a", "Back+A", "Back+A"}}};
+  s.buttons = true;
   return s;
 }
 

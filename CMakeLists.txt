@@ -45,6 +45,26 @@ if(SKYLANDERS_ALCHEMY_STB)
     target_compile_features(skylanders_alchemy PUBLIC cxx_std_23)
 endif()
 
+# lang/<language>.txt, our texts in further languages, built into the program as bytes (src/portal/texts_files.h). In both
+# libraries below; written again only when a file changes.
+set(_skylanders_langs "")
+set(_skylanders_lang_rows "")
+file(GLOB _skylanders_lang_files CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/lang/*.txt")
+foreach(_file IN LISTS _skylanders_lang_files)
+    get_filename_component(_name "${_file}" NAME_WE)
+    file(READ "${_file}" _hex HEX)
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _bytes "${_hex}")
+    string(APPEND _skylanders_langs "const unsigned char k_${_name}[] = {${_bytes}};\n")
+    string(APPEND _skylanders_lang_rows "    {\"${_name}\", k_${_name}, sizeof(k_${_name})},\n")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_file}")
+endforeach()
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated/texts_files.cpp.new"
+     "#include \"portal/texts_files.h\"\n\nnamespace skylanders::texts {\nnamespace {\n${_skylanders_langs}}  // namespace\n"
+     "extern const BuiltInFile kBuiltInFiles[] = {\n${_skylanders_lang_rows}    {nullptr, nullptr, 0},\n};\n}  // namespace skylanders::texts\n")
+configure_file("${CMAKE_CURRENT_BINARY_DIR}/generated/texts_files.cpp.new"
+               "${CMAKE_CURRENT_BINARY_DIR}/generated/texts_files.cpp" COPYONLY)
+set(SKYLANDERS_TEXTS_SOURCES src/portal/texts.cpp "${CMAKE_CURRENT_BINARY_DIR}/generated/texts_files.cpp")
+
 # skylanders_portal_figures: only the figure files (catalog, names, elements, stats), for programs
 # without the SDK such as the Core of Light launcher. On Windows it needs no SDK tree: AES and MD5
 # come from Windows (CNG). Built whenever REXSDK_DIR isn't set. one_copy.cpp: the launcher looks up a
@@ -64,6 +84,7 @@ set(SKYLANDERS_PORTAL_FIGURE_SOURCES
     src/portal/figures_folder_use.cpp
     src/portal/menu_favourites.cpp
     src/portal/one_copy.cpp
+    src/portal/own_beside_toy.cpp
     src/portal/save_area.cpp
     src/portal/shared_files.cpp
     src/portal/shared_progress.cpp
@@ -72,7 +93,7 @@ set(SKYLANDERS_PORTAL_FIGURE_SOURCES
     src/portal/trap_villain.cpp
 )
 if(NOT REXSDK_DIR)
-    add_library(skylanders_portal_figures STATIC ${SKYLANDERS_PORTAL_FIGURE_SOURCES})
+    add_library(skylanders_portal_figures STATIC ${SKYLANDERS_PORTAL_FIGURE_SOURCES} ${SKYLANDERS_TEXTS_SOURCES})
     target_include_directories(skylanders_portal_figures PUBLIC src)
     if(WIN32)
         target_compile_definitions(skylanders_portal_figures PRIVATE SKYLANDERS_PORTAL_CRYPTO_CNG)
@@ -114,6 +135,7 @@ if(NOT REXSDK_DIR)
 endif()
 
 add_library(skylanders_portal_core STATIC
+    ${SKYLANDERS_TEXTS_SOURCES}
     src/portal/audio.cpp
     src/portal/data_folder.cpp
     src/portal/edited_figures.cpp
@@ -134,14 +156,20 @@ add_library(skylanders_portal_core STATIC
     src/portal/mod_words.cpp
     src/portal/network_figures.cpp
     src/portal/guest_library.cpp
+    src/portal/guest_marks.cpp
     src/portal/enlarge_picture.cpp
     src/portal/gone_pads.cpp
     src/portal/health_ledger.cpp
+    src/portal/jpeg_file.cpp
     src/portal/old_portal_light.cpp
+    src/portal/picture_grid.cpp
+    src/portal/picture_ring.cpp
     src/portal/player_ring.cpp
     src/portal/portal_claim.cpp
     src/portal/portal_mode.cpp
     src/portal/problem_report_text.cpp
+    src/portal/report_zip.cpp
+    src/portal/zip_file.cpp
     src/portal/prompt_icons.cpp
     src/portal/prompt_tables.cpp
     src/portal/run_code.cpp
@@ -162,6 +190,7 @@ add_library(skylanders_portal_core STATIC
     src/portal/soul_gem_view.cpp
     src/portal/soul_gem_names.cpp
     src/portal/one_copy.cpp
+    src/portal/own_beside_toy.cpp
     src/portal/photo_camera.cpp
     src/portal/photo_file.cpp
     src/portal/photo_walls.cpp
@@ -175,6 +204,7 @@ add_library(skylanders_portal_core STATIC
     src/portal/trap_villain.cpp
     src/portal/twin_pads.cpp
     src/portal/xam_bridge.cpp
+    src/portal_rex/font_letters.cpp
     "${REXSDK_DIR}/thirdparty/aes_128/aes.c"
     "${REXSDK_DIR}/thirdparty/libmspack/cabextract/md5.c"
 )
@@ -194,19 +224,29 @@ if(SKYLANDERS_PORTAL_TESTS)
               figure_catalog_test figure_crypto_test figure_stats_test audio_test xam_bridge_test
               trap_villain_test g726_test figure_info_test real_portal_bridge_test toy_save_test traffic_log_test
               old_portal_light_test finish_once_test prompt_icons_test run_logic_test save_medals_test save_stars_test soul_gem_names_test mod_list_test
-              vv_save_test vv_tracker_bits_test menu_favourites_test problem_report_test centred_picture_test case_path_test font_file_test
+              vv_save_test vv_tracker_bits_test menu_favourites_test problem_report_test centred_picture_test case_path_test font_file_test font_letters_test
               soul_gem_cache_test soul_gem_view_test slot_saves_test player_ring_test script_numbers_test tab_row_test imaginator_picture_test
-              player_columns_test twin_pads_test gone_pads_test data_folder_test one_copy_test network_figures_test guest_library_test network_pad_test
-              settings_lines_test setting_look_test picture_preset_test swap_wheel_test screen_place_test object_toy_test
+              player_columns_test twin_pads_test gone_pads_test data_folder_test one_copy_test network_figures_test guest_library_test guest_marks_test network_pad_test
+              settings_lines_test setting_look_test picture_preset_test picture_size_test swap_wheel_test screen_place_test object_toy_test
               health_ledger_test enlarge_picture_test toy_gate_test figure_wish_test toast_text_test figure_edit_test edited_figures_test shared_progress_test
               shared_files_test shared_files_review_test run_seller_test run_code_test run_way_text_test shop_page_test soul_gem_frame_test older_hint_test gem_picture_test
               photo_camera_test photo_file_test photo_gate_test photo_view_test photo_walls_test save_net_test save_wait_test figure_saver_test whole_file_test
-              late_news_test)
+              late_news_test texts_test picture_grid_test picture_ring_test report_zip_test own_beside_toy_test renderer_choice_test)
         add_executable(skylanders_${t} tests/${t}.cpp)
         target_include_directories(skylanders_${t} PRIVATE tests)
         target_link_libraries(skylanders_${t} PRIVATE skylanders_portal_core)
         add_test(NAME skylanders_${t} COMMAND skylanders_${t})
     endforeach()
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        # A problem report's ZIP opened by a reader that isn't ours.
+        add_test(NAME skylanders_report_zip_opens_test
+                 COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tests/report_zip_test.py"
+                         "$<TARGET_FILE:skylanders_report_zip_test>")
+        # The language files against the texts in the code (lang/README.md): no entry without a text, the same places for values.
+        add_test(NAME skylanders_language_files_test
+                 COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/lang/check.py")
+    endif()
     # Where the player is needs the SDK for its log only: tests/stubs has that header, empty.
     add_executable(skylanders_where_test tests/where_test.cpp src/dev/where.cpp)
     target_include_directories(skylanders_where_test PRIVATE tests/stubs tests)
@@ -228,6 +268,11 @@ if(SKYLANDERS_PORTAL_TESTS)
             target_link_libraries(skylanders_${t} PRIVATE skylanders_alchemy)
             add_test(NAME skylanders_${t} COMMAND skylanders_${t})
         endforeach()
+        # Read back with the same stb_image.
+        add_executable(skylanders_jpeg_file_test tests/jpeg_file_test.cpp)
+        target_include_directories(skylanders_jpeg_file_test PRIVATE tests "${SKYLANDERS_ALCHEMY_STB}")
+        target_link_libraries(skylanders_jpeg_file_test PRIVATE skylanders_portal_core)
+        add_test(NAME skylanders_jpeg_file_test COMMAND skylanders_jpeg_file_test)
         # Between the two libraries: the games compile it into skylanders_portal_rex.
         add_executable(skylanders_ui_pictures_test tests/ui_pictures_test.cpp src/portal/ui_pictures.cpp)
         target_include_directories(skylanders_ui_pictures_test PRIVATE tests)
@@ -283,6 +328,8 @@ if(TARGET rex::runtime)
         src/portal_rex/png_file.cpp
         src/portal_rex/pc_facts.cpp
         src/portal_rex/problem_note.cpp
+        src/portal_rex/picture_check.cpp
+        src/portal_rex/last_seconds.cpp
         src/portal_rex/problem_report.cpp
         src/portal_rex/movie_skip.cpp
         src/portal_rex/file_watch.cpp

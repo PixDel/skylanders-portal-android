@@ -64,6 +64,7 @@ REXCVAR_DECLARE(bool, run_star_shards);
 REXCVAR_DECLARE(bool, run_stars_more);
 REXCVAR_DECLARE(bool, run_stars_offered);
 REXCVAR_DECLARE(bool, run_gem_finish);
+REXCVAR_DECLARE(bool, run_gates_open);
 REXCVAR_DECLARE(int32_t, run_redraw);
 REXCVAR_DECLARE(int32_t, run_team_size);
 
@@ -78,7 +79,8 @@ bool AnyRule();
 // The run's settings belong to the profile, for all six games (the owner, 2026-12-22): game_mode.txt next to its figures,
 // written by this menu and by Core of Light. FollowMode takes over what the file says when it changed since the last look
 // (at the start, when the menu opens, when the Game mode page stored it); without the file each game's own settings file
-// counts, as before. UI thread.
+// counts, as before. A run that goes keeps its rules (run_logic.h RunGoes): they are noted in its own file with its first
+// progress, and whatever a settings file or an older Core of Light says since is put back here, in game_mode.txt too. UI thread.
 void FollowMode();
 // A limit from before there was a Challenge (run_logic.h ChallengeUntold): what to tell the player now, once for the
 // profile; empty when there is nothing to tell, or when the file can't keep that it was told. UI thread.
@@ -237,6 +239,12 @@ std::string SoulGemFound(std::string_view skylander, bool from_save = false);
 // read right now (another program holds it). Nothing has changed then: tell it again later (portal/late_news.h), a gem with
 // `from_save`, since the player may be in a hub by then. UI thread.
 bool Untold();
+// Elemental gates open for everyone (run_gates_open): in every kind of run and in Challenge, not in the normal game. The
+// game's hook at the gate's check asks GatesOpen, any thread, every frame if it likes: five flags, no lock. The game says
+// OfferOpenGates at its start; without it the menu has no row for it.
+void OfferOpenGates();
+bool OpenGatesOffered();
+bool GatesOpen();
 // The gem SoulGemFound had last lies in a level finished before and counts at its next end (run_gem_finish). UI thread.
 bool GemWaits();
 
@@ -283,7 +291,7 @@ bool ShopOpen();
 bool AnyLevelFinished();
 
 // Starts the run over, for all six games: only the starters. `seed`: who is in which Soul Gem, from a friend's code; 0: the
-// run draws its own. Writes the run file.
+// run draws its own. Writes the run file. The rules of the new one are stored before (ModePage::Start, then CloseModePage).
 void NewRun(uint32_t luck = 0);
 // The luck of the run of that kind (RunState::luck), for its code; 0: none, or a run from before there was one. UI thread.
 uint32_t LuckFor(portal::run::Mode mode);

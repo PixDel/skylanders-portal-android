@@ -1,12 +1,18 @@
 #include "portal_rex/menu_draw.h"
 
 #include <algorithm>
+#include <atomic>
+#include <bitset>
 #include <cfloat>
+#include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <initializer_list>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 
@@ -18,7 +24,11 @@
 #endif
 
 #include "portal/tab_row.h"
+#include "portal/data_folder.h"
+#include "portal/system_locale.h"
+#include "portal/texts.h"
 #include "portal_rex/font_file.h"
+#include "portal_rex/font_letters.h"
 #include "portal_rex/game_font.h"
 #include "portal_rex/input_pictures.h"
 #include "portal_rex/portal_menu_input.h"
@@ -26,6 +36,10 @@
 REXCVAR_DEFINE_DOUBLE(menu_scale, 1.0, "UI",
                       "Size of the menus (settings, portal, player, achievements), text and layout "
                       "together: 1.0 as designed for a 1080p TV, larger for small screens (0.5 to 2.0)");
+
+REXCVAR_DEFINE_STRING(menu_language, "auto", "Game",
+                      "Language of our own menus and messages: auto (as the game, or as Windows if the disc lacks that language), "
+                      "or english, german or one there is a lang/<language>.txt for. The game itself keeps its language.");
 
 namespace skylanders {
 namespace {
@@ -43,6 +57,10 @@ namespace {
 
 ImFont* g_font_title = nullptr;
 ImFont* g_font_bold = nullptr;
+// The letters U+00C0 to U+017F the game's title font lacks and its text font has. SuperChargers' title font has no a with umlaut and no
+// e with grave among others, and the Windows font's in the middle of a word stood out: such a text is drawn in the text font.
+// Empty for a title font without small letters (Swap Force, Imaginators): there every word is the Windows font's anyway.
+std::bitset<0x180> g_title_lacks;
 // Baked large so they stay sharp when drawn smaller on 1080p and 1440p.
 constexpr float kTitleBakeSize = 72.0f;
 constexpr float kBoldBakeSize = 44.0f;
@@ -211,6 +229,33 @@ const ImFontLoader* BitmapLoader() {
 const ImWchar kWindowsRanges[] = {0x0020, 0x00FF, 0x0100, 0x017F, 0x2000, 0x206F,
                                   0x2190, 0x21FF, 0x25A0, 0x25FF, 0};
 
+// Fills g_title_lacks (see there).
+void NoteTitleLetters(const GameFont* title, const GameFont* body) {
+  g_title_lacks.reset();
+  if (!title || !body) return;
+  const auto letters = [](const GameFont& font) {
+    std::bitset<0x180> has;
+    for (const GameFontGlyph& g : font.glyphs) {
+      if (g.codepoint < has.size()) has.set(g.codepoint);
+    }
+    return has;
+  };
+  const std::bitset<0x180> in_title = letters(*title), in_body = letters(*body);
+  if (!in_title['a'] || !in_title['o']) return;
+  for (size_t c = 0xC0; c < g_title_lacks.size(); ++c) g_title_lacks[c] = in_body[c] && !in_title[c];
+}
+
+// The font for a text: the title font, or the text font where the title font lacks one of the text's letters.
+ImFont* FontFor(ImFont* font, std::string_view text) {
+  if (font != g_font_title || !g_font_bold || g_title_lacks.none()) return font;
+  for (size_t i = 0; i + 1 < text.size(); ++i) {
+    const auto lead = uint8_t(text[i]);
+    if (lead < 0xC3 || lead > 0xC5) continue;  // U+00C0 to U+017F are two bytes
+    if (g_title_lacks[size_t(lead & 0x1F) << 6 | (uint8_t(text[i + 1]) & 0x3F)]) return g_font_bold;
+  }
+  return font;
+}
+
 // The game's font with a system/bundled TTF merged in for glyphs it lacks, or the fallback TTF alone.
 ImFont* AddFont(ImFontAtlas* atlas, const std::shared_ptr<const GameFont>& game, const char* name,
                 std::initializer_list<const char*> fallback_ttfs, float size) {
@@ -229,6 +274,8 @@ ImFont* AddFont(ImFontAtlas* atlas, const std::shared_ptr<const GameFont>& game,
     cfg.FontLoader = BitmapLoader();
     cfg.FontDataOwnedByAtlas = true;
     cfg.SizePixels = size;
+    // The ranges say what is loaded at the start: without them the letters we build (U+0100 up) only came with a fallback font.
+    cfg.GlyphRanges = kWindowsRanges;
     font = atlas->AddFont(&cfg);
   }
   // Try each existing candidate in turn: one may exist but fail to load (unreadable by the time it
@@ -253,6 +300,9 @@ ImFont* AddFont(ImFontAtlas* atlas, const std::shared_ptr<const GameFont>& game,
 }  // namespace
 
 void AddFonts(ImFontAtlas* atlas) {
+  g_game_fonts.title = WithOwnLetters(std::move(g_game_fonts.title));
+  g_game_fonts.body = WithOwnLetters(std::move(g_game_fonts.body));
+  NoteTitleLetters(g_game_fonts.title.get(), g_game_fonts.body.get());
 #ifdef _WIN32
   g_font_title = AddFont(atlas, g_game_fonts.title, "game font: title",
                          {"C:\\Windows\\Fonts\\seguibl.ttf"}, kTitleBakeSize);
@@ -375,25 +425,25 @@ void Label(ImDrawList* dl, ImFont* font, float size, ImVec2 pos, ImU32 col, std:
            float wrap) {
   std::string held;
   text = InFont(font, text, held);
-  dl->AddText(font, size, pos, col, text.data(), text.data() + text.size(), wrap);
+  dl->AddText(FontFor(font, text), size, pos, col, text.data(), text.data() + text.size(), wrap);
 }
 
 void OutlinedLabel(ImDrawList* dl, ImFont* font, float size, ImVec2 pos, ImU32 col,
-                   std::string_view text, float outline) {
+                   std::string_view text, float outline, float wrap) {
   const ImU32 shadow = Rgba(10, 8, 24, 220);
   for (int dx = -1; dx <= 1; ++dx) {
     for (int dy = -1; dy <= 1; ++dy) {
-      if (dx || dy) Label(dl, font, size, {pos.x + dx * outline, pos.y + dy * outline}, shadow, text);
+      if (dx || dy) Label(dl, font, size, {pos.x + dx * outline, pos.y + dy * outline}, shadow, text, wrap);
     }
   }
-  Label(dl, font, size, {pos.x, pos.y + outline * 1.5f}, shadow, text);
-  Label(dl, font, size, pos, col, text);
+  Label(dl, font, size, {pos.x, pos.y + outline * 1.5f}, shadow, text, wrap);
+  Label(dl, font, size, pos, col, text, wrap);
 }
 
 ImVec2 TextSize(ImFont* font, float size, std::string_view text, float wrap) {
   std::string held;
   text = InFont(font, text, held);
-  return font->CalcTextSizeA(size, FLT_MAX, wrap, text.data(), text.data() + text.size());
+  return FontFor(font, text)->CalcTextSizeA(size, FLT_MAX, wrap, text.data(), text.data() + text.size());
 }
 
 // ImGui's multi-colour rectangles have square corners, so the rounded shape is drawn in white and
@@ -777,10 +827,46 @@ int DrawTabRow(ImDrawList* dl, ImVec2 a, float right, const std::vector<std::str
 }
 
 bool GermanText() {
+  // Asked anew once a second: the menus call this for every text, and the answer changes at start-up only, or with
+  // menu_language.
+  static std::atomic<bool> german{false};
+  static std::atomic<int64_t> asked{INT64_MIN};
+  const int64_t now =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  if (const int64_t last = asked.load(); last != INT64_MIN && now - last < 1000) return german;
+  asked = now;
+  const std::string language = TextLanguage();
+  static const std::filesystem::path beside = ProgramFolder();
+  texts::SetLanguage(language, beside);
+  german = language == "german";
+  return german;
+}
+
+std::string TextLanguage() {
+  if (const std::string own = REXCVAR_GET(menu_language); !own.empty() && own != "auto") return own;
   // user_language is the SDK's (XGetLanguage); the apps set it from their `language` setting at
-  // startup. Before that, or in an app without that step, the setting itself.
-  if (rex::cvar::GetFlagByName("user_language") == "3") return true;
-  return rex::cvar::GetFlagByName("language") == "german";
+  // startup, some languages through the country. Before that, or in an app without that step, the setting itself.
+  const auto number = [](const char* name) {
+    const std::string value = rex::cvar::GetFlagByName(name);
+    uint32_t out = 0;
+    std::from_chars(value.data(), value.data() + value.size(), out);
+    return out;
+  };
+  const std::string console = texts::LanguageOfConsole(number("user_language"), number("user_country"));
+  // A number given directly (--user_language, or in the settings file): that is what was asked for. The apps set the flag in
+  // code, which leaves its source at the default.
+  using rex::cvar::Source;
+  if (const Source from = rex::cvar::GetFlagSource("user_language"); from != Source::kDefault && from != Source::kProgram) {
+    return console;
+  }
+  // The setting the game started with: one changed in the menu (kRuntime) applies to the game from the next start only, and
+  // the menus go with the game.
+  static std::mutex mutex;
+  static std::string setting;
+  static const std::string system = SystemTextLanguage();
+  const std::lock_guard lock(mutex);
+  if (setting.empty() || rex::cvar::GetFlagSource("language") != Source::kRuntime) setting = rex::cvar::GetFlagByName("language");
+  return texts::LanguageOfMenus(setting, console, system);
 }
 
 }  // namespace skylanders::menu_draw

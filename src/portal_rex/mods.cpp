@@ -10,6 +10,7 @@
 
 #include "portal/mod_list.h"
 #include "portal/mod_words.h"
+#include "portal/texts.h"
 #include "portal_rex/portal_rex.h"
 #include "portal_rex/utf8_path.h"
 
@@ -117,7 +118,7 @@ SettingsPage ModsPage(std::string_view game) {
     }
     if (!problem.empty()) {
       // Shown, so its maker sees why; it can still be switched (the log says it's left out).
-      s.help_en = about + "\nCan't be used: " + portal::ModProblemText(problem, false);
+      s.help_en = about + "\n" + texts::T("Can't be used: ") + portal::ModProblemText(problem, false);
       s.help_de = about_de + "\nGeht nicht: " + portal::ModProblemText(problem, true);
     } else {
       s.help_en = about + "\nTakes effect at the next start.";
@@ -143,11 +144,11 @@ SettingsPage ModsPage(std::string_view game) {
   Setting open;
   open.en = "Open the mods folder";
   open.de = "Mods-Ordner \xC3\xB6" "ffnen";
-  open.help_en = "A mod is a folder in here with a mod.toml and a files folder whose files take\n"
+  open.help_en = "A mod is a folder in here with a mod.toml and a files folder whose files take "
                  "the place of the disc's at the same path (as under rom).\n"
                  "\n"
                  "Mods come from players, not from this project: use the ones you trust.";
-  open.help_de = "Ein Mod ist ein Ordner hier drin mit einer mod.toml und einem Ordner files,\n"
+  open.help_de = "Ein Mod ist ein Ordner hier drin mit einer mod.toml und einem Ordner files, "
                  "dessen Dateien die der Disc am selben Pfad ersetzen (wie unter rom).\n"
                  "\n"
                  "Mods kommen von Spielern, nicht von diesem Projekt: Nimm die, denen du traust.";

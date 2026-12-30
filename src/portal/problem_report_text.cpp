@@ -16,7 +16,7 @@ namespace {
 // The report keeps the newest few logs and notes, and only the end of a log, so a long session
 // still makes a report a player can attach.
 constexpr size_t kMaxLogs = 4;
-constexpr size_t kMaxNotes = 3;
+constexpr size_t kMaxNotes = 4;  // the report's own and the three pictures kept with F12
 constexpr std::uintmax_t kMaxLogBytes = 512 * 1024;
 // So much of a log is read before its repeated lines are collapsed.
 constexpr std::uintmax_t kMaxLogRead = 4 * 1024 * 1024;
@@ -907,6 +907,8 @@ std::string SessionSummary(const std::string& program, const std::vector<std::st
   add("Graphics card", card);
   add("Render path", After(LastWith(log, " render target cache: "), " render target cache: "));
   add("Vulkan features missing", After(FirstWith(log, "Vulkan features missing: "), "Vulkan features missing: "));
+  // From the start of the game; a note has the same line of its own moment.
+  add("Graphics memory at the start", After(LastWith(log, "Graphics memory: "), "Graphics memory: "));
   add("Screens", After(LastWith(log, "Screens: "), "Screens: "));
   // Every controller with its USB id, how it is connected and whether it was left out (portal_menu_input.cpp).
   add("Controllers", After(LastWith(log, "Input: controllers: "), "Input: controllers: "));
@@ -956,7 +958,7 @@ std::string BuildGameReport(const fs::path& work_dir, const fs::path& exe_dir,
                             const std::vector<std::pair<std::string, std::string>>& private_words) {
   std::string report;
   AddPart(report, "info",
-          "Game: " + program + "\nMade by the game's Report a problem (without Core of Light)",
+          "Game: " + program + "\nMade by the game's Report a problem (without Core of Light)\nAttached to a GitHub issue, everybody can open this file. It holds this text and pictures of the game, no game files.",
           private_words);
 
   // The summary, what the player noted, then the session it is about, then the rest.

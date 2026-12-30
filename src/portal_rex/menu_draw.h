@@ -53,7 +53,7 @@ void Label(ImDrawList* dl, ImFont* font, float size, ImVec2 pos, ImU32 col, std:
            float wrap = 0.0f);
 // Text with a dark outline, for titles over busy backgrounds.
 void OutlinedLabel(ImDrawList* dl, ImFont* font, float size, ImVec2 pos, ImU32 col,
-                   std::string_view text, float outline);
+                   std::string_view text, float outline, float wrap = 0.0f);
 ImVec2 TextSize(ImFont* font, float size, std::string_view text, float wrap = 0.0f);
 // The top to draw a one-line label of `size` at so its capitals are centred on `centre_y`, for
 // labels in a box (tabs, chips, buttons, hints): the menus' fonts have Segoe UI's proportions (the
@@ -139,8 +139,11 @@ bool Tapped();
 // Multiplies the alpha of every vertex drawn into `dl` since `first_vertex` (a fade-in).
 void FadeVertices(ImDrawList* dl, int first_vertex, float alpha);
 
-// True when the menus should speak German: the game runs in German, by the Xbox 360 language the
-// app gave it (user_language 3), which also covers a `language` of "auto" or a raw id.
+// True when the menus should speak German, by TextLanguage(). The game itself may speak another language then (its disc has no
+// German), so a text looked for on the disc in German may not be there.
 bool GermanText();
+// The language of our texts as the `language` setting names it ("french"): menu_language, else what the game
+// runs in, or the PC's language where the disc lacks that (texts::LanguageOfMenus).
+std::string TextLanguage();
 
 }  // namespace skylanders::menu_draw

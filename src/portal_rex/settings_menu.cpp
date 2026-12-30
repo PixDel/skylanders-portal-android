@@ -50,12 +50,16 @@
 #include <rex/ui/keybinds.h>
 #include <rex/ui/windowed_app_context.h>
 
+#include "portal/picture_size.h"
 #include "portal/setting_look.h"
+#include "portal/texts.h"
 #include "portal_rex/input_pictures.h"
 #include "portal_rex/menu_draw.h"
 #include "portal_rex/portal_look.h"
 #include "portal_rex/portal_menu_input.h"
 #include "portal_rex/portal_rex.h"
+#include "portal_rex/picture_check.h"
+#include "portal_rex/last_seconds.h"
 #include "portal_rex/problem_note.h"
 #include "portal_rex/settings_file.h"
 #include "portal_rex/settings_schema.h"
@@ -112,10 +116,10 @@ using Clock = std::chrono::steady_clock;
 
 bool g_german = false;
 
-const std::string& Tr(const std::string& en, const std::string& de) {
-  return g_german && !de.empty() ? de : en;
+std::string Tr(const std::string& en, const std::string& de) {
+  return g_german && !de.empty() ? de : texts::T(en, de);
 }
-const char* Tr(const char* en, const char* de) { return g_german ? de : en; }
+const char* Tr(const char* en, const char* de) { return texts::Pick(g_german, en, de); }
 
 // What the menu does with one frame of input.
 struct Actions {
@@ -306,7 +310,7 @@ std::string EntryName(const ButtonEntry& entry) {
     names += (names.empty() ? "" : " + ") + ButtonName(button);
   }
   if (!entry.hold) return names;
-  return g_german ? names + " halten" : "hold " + names;
+  return g_german ? names + " halten" : texts::T("hold ") + names;
 }
 
 // The keyboard bind that does the same as a *_buttons setting (they are registered next to it).
@@ -316,6 +320,7 @@ const char* KeyboardBindOf(const std::string& cvar) {
   if (cvar == "player_menu_buttons") return "bind_player_menu";
   if (cvar == "settings_menu_buttons") return "bind_settings_menu";
   if (cvar == "portal_quick_swap_buttons") return "bind_portal_quick_swap";
+  if (cvar == "photo_mode_buttons") return "bind_photo_mode";
   return nullptr;
 }
 
@@ -765,6 +770,8 @@ int IndexOf(const Setting& s) {
 
 std::atomic<bool> g_settings_open{false};
 
+portal::PixelSize GameScreenSize();
+
 bool ApplyLater(const Setting& s) {
   if (s.restart) return true;
   if (s.cvar.empty()) return false;
@@ -961,6 +968,7 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
 
   void Start() {
     g_settings_open = true;
+    screen_ = GameScreenSize();
     g_state.edits.clear();
     g_state.before.clear();
     // Start with the picture of what opened the menu.
@@ -1507,6 +1515,27 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
     return h;
   }
 
+  // What the chosen Resolution costs, under its explanation (Core of Light #339). The console's own size is only known to
+  // the game, whose "Base resolution" row names it ("Original (1040x620)").
+  std::string DrawnSizeText(const Setting& s) const {
+    portal::PixelSize console;
+    if (const Setting* scene = FindSetting("scene_size")) {
+      for (const SettingOption& option : scene->options) {
+        if (option.value.empty()) console = portal::SizeIn(option.en);
+      }
+    }
+    const portal::PixelSize drawn =
+        portal::DrawnSize(portal::SizeIn(ValueOf("scene_size")), console, NativeRenderer() || !VulkanRenderer(),
+                          std::atoi(CurrentValue(s).c_str()));
+    if (!drawn || !screen_) return {};
+    return "\n" + texts::Fill(texts::Pick(g_german,
+                                          "With this choice it draws about {}, your screen shows {}. More than the screen "
+                                          "shows costs a lot of speed and brings little.",
+                                          "Mit dieser Wahl zeichnet es etwa {}, dein Bildschirm zeigt {}. Mehr als der "
+                                          "Bildschirm zeigt, kostet viel Tempo und bringt wenig."),
+                              {portal::SizeText(drawn), portal::SizeText(screen_)});
+  }
+
   // A setting's explanation, with what stands in its way before it.
   std::string HelpText(const Setting& s) const {
     // The overview's text is about the controller; with the keyboard in use it says what the
@@ -1518,15 +1547,16 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
         "Alle Men\xC3\xBC-Tasten auf der Tastatur und die Tasten, mit denen du spielst: Bei jeder steht, welche "
         "Controller-Taste sie ist. "
         "\xC3\x84ndern kannst du sie auf der Seite Tastatur.";
-    const std::string help =
+    std::string help =
         keyboard_view_ && IsOverview(s) ? Tr(kKeyboardHelpEn, kKeyboardHelpDe) : Tr(s.help_en, s.help_de);
+    if (s.cvar == "resolution_scale") help += DrawnSizeText(s);
     if (s.launcher_only) {
       return Tr("Changed in Core of Light: the game's settings, before it starts. ",
                 "Wird in Core of Light ge\xC3\xA4ndert: Einstellungen des Spiels, vor dem Start. ") +
              help;
     }
     if (const Setting* needs = Enabled(s) ? nullptr : FindSetting(s.enabled_by)) {
-      return (g_german ? "Nur mit \xE2\x80\x9E" + needs->de + "\xE2\x80\x9C an. " : "Only with \"" + needs->en + "\" on. ") + help;
+      return (g_german ? "Nur mit \xE2\x80\x9E" + needs->de + "\xE2\x80\x9C an. " : texts::Fill(texts::T("Only with \"%s\" on. "), {texts::T(needs->en, needs->de)})) + help;
     }
     return help;
   }
@@ -1585,11 +1615,14 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
       Label(dl, BoldFont(), help_size, {a.x + S(24), y}, kDim, help, wrap);
       y += TextSize(BoldFont(), help_size, help, wrap).y + S(22);
     }
-    // What the resolution's steps do: the same picture at 1x and at the chosen step beside each other, where there is room.
-    const float example_h = (b.x - a.x - S(48)) * 302.0f / 640.0f;
-    if (NewLook() && s->cvar == "resolution_scale" && y + example_h + S(170) < b.y) {
+    // What the resolution's steps do: the same picture at 1x and at the chosen step beside each other, where there is room
+    // above the choices; a long text makes it a little smaller.
+    const float whole_h = (b.x - a.x - S(48)) * 302.0f / 640.0f;
+    const float below_h = S(20) + ChoicesHeight(*s, 0, b.x - a.x - S(48)) + (ApplyLater(*s) ? S(48) : 0.0f);
+    const float example_h = std::min(whole_h, b.y - y - below_h);
+    if (NewLook() && s->cvar == "resolution_scale" && example_h > whole_h * 0.6f) {
       if (const ImTextureID sheet = ResolutionStepsTexture()) {
-        const float x0 = a.x + S(24), x1 = b.x - S(24), mid = (x0 + x1) / 2;
+        const float mid = (a.x + b.x) / 2, half = example_h * 320.0f / 302.0f, x0 = mid - half, x1 = mid + half;
         const int step = std::clamp(std::atoi(CurrentValue(*s).c_str()), 1, 4);
         const float u0 = float((step - 1) % 2) * 0.5f, v0 = float((step - 1) / 2) * 0.5f, in = 0.001f;
         dl->AddImage(sheet, {x0, y}, {mid, y + example_h}, {in, in}, {0.25f, 0.5f - in});
@@ -1690,7 +1723,7 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
       const char* bind = KeyboardBindOf(setting.cvar);
       if (!bind) return;
       const ImU32 colour = kColours[lines.size() % std::size(kColours)];
-      std::string text = Tr(setting.en, setting.de) + ": ";
+      std::string text = Tr(setting.en, setting.de) + std::string(texts::Colon());
       const std::vector<std::string> keys = SplitKeys(rex::cvar::GetFlagByName(bind));
       for (size_t i = 0; i < keys.size(); ++i) {
         text += (i ? " / " : "") + input_pictures::KeyLegend(keys[i], g_german);
@@ -1750,7 +1783,7 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
     if (IsOverview(s)) {
       for (const Setting& other : Page()->settings) {
         if (!other.buttons || other.cvar.empty()) continue;
-        Group group{ParseButtonEntries(ValueOf(other.cvar)), Tr(other.en, other.de) + ": "};
+        Group group{ParseButtonEntries(ValueOf(other.cvar)), Tr(other.en, other.de) + std::string(texts::Colon())};
         for (size_t i = 0; i < group.entries.size(); ++i) {
           group.label += (i ? " / " : "") + EntryName(group.entries[i]);
         }
@@ -1887,6 +1920,7 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
   bool first_frame_ = true;
   bool waiting_for_release_ = true;
   bool waiting_for_menu_ = false;  // another menu is still closing
+  portal::PixelSize screen_;       // GameScreenSize when the menu opened
   bool confirm_ = false;           // asking about unsaved changes
   int confirm_choice_ = 0;
   bool ask_ = false;               // an action row's question (Setting::confirm_en)
@@ -1955,6 +1989,7 @@ void RegisterSettingsMenu(rex::ui::ImGuiDrawer* drawer, rex::ui::WindowedAppCont
   RegisterProblemNote(drawer, app_context);
   g_state.pages = std::move(pages);
   FitPagesToSystem(g_state.pages);
+  TellRendererLeftOut();
   g_state.config_path = std::move(config_path);
   // The volume and the frame rate display as saved (the launcher writes them too).
   ApplyGameVolume(REXCVAR_GET(game_volume));
@@ -2281,16 +2316,16 @@ void AddQuitSettings(SettingsPage& page) {
       quick_key + " in the game keeps the picture of that very moment, without this menu. Your next report takes the last three "
       "along.\n"
       "\n"
-      "It puts a report file (this game's settings and logs) and the pictures on your desktop. Nothing is sent by itself: attach "
-      "them to your Discord post or GitHub issue.";
+      "It puts one file (a ZIP) on your desktop: this game's settings and logs, and the pictures. Nothing is sent by itself: drag it "
+      "into your Discord post or GitHub issue.";
   report.help_de =
       "Speichert das Bild von genau jetzt und welche Art Problem es ist (auf Wunsch mit ein paar "
       "Worten von der Tastatur).\n" +
       quick_key + " im Spiel merkt sich das Bild von genau dem Moment, ohne dieses Men\xC3\xBC. Dein n\xC3\xA4" "chster Bericht nimmt "
       "die letzten drei mit.\n"
       "\n"
-      "Bericht (Einstellungen und Logs dieses Spiels) und Bilder landen auf deinem Desktop. Von allein wird nichts verschickt: "
-      "H\xC3\xA4ng sie an deinen Discord- oder GitHub-Beitrag.";
+      "Auf deinem Desktop landet eine einzige Datei (ein ZIP): Einstellungen und Logs dieses Spiels und die Bilder. Von allein wird "
+      "nichts verschickt: Zieh sie in deinen Discord- oder GitHub-Beitrag.";
   report.action = [] { OpenProblemNote(); };
 #endif
   Setting quit;
@@ -2326,6 +2361,34 @@ void AddQuitSettings(SettingsPage& page) {
   if (!REXCVAR_GET(started_by_launcher)) top.push_back(std::move(restart));
 #if !defined(__ANDROID__)
   top.push_back(std::move(report));
+  // The last seconds before a report (last_seconds.h).
+  Setting last_seconds;
+  last_seconds.cvar = "report_last_seconds";
+  last_seconds.en = "Last 20 seconds for reports";
+  last_seconds.de = "Letzte 20 Sekunden f\xC3\xBCr Berichte";
+  last_seconds.help_en = "Keeps two small pictures of the game a second, only in memory and only for the last 20 seconds. A problem "
+                         "report puts them into its file, so a moment that is already over can still be seen.\n"
+                         "\n"
+                         "Without a report they are never saved, and nothing is sent by itself.";
+  last_seconds.help_de = "Merkt sich zwei kleine Bilder vom Spiel pro Sekunde, nur im Arbeitsspeicher und nur die letzten 20 Sekunden. "
+                         "Ein Problembericht legt sie in seine Datei, damit man auch einen Moment sieht, der schon vorbei ist.\n"
+                         "\n"
+                         "Ohne Bericht werden sie nie gespeichert, und von allein wird nichts verschickt.";
+  if (CanKeepLastSeconds()) top.push_back(std::move(last_seconds));
+  // The picture check's reload (picture_check.h) for the player: where a wrong picture was only old data, it is right again.
+  Setting reload;
+  reload.en = "Reload the picture";
+  reload.de = "Bild neu laden";
+  reload.help_en = "For something that looks wrong and stays that way. Gives the graphics card everything the picture is made "
+                   "of again, the game goes on.\n"
+                   "\n"
+                   "Better report the problem first: the report checks this by itself, and afterwards it may be gone.";
+  reload.help_de = "F\xC3\xBCr etwas, das falsch aussieht und so bleibt. Die Grafikkarte bekommt alles neu, woraus das Bild besteht, das "
+                   "Spiel l\xC3\xA4uft weiter.\n"
+                   "\n"
+                   "Melde das Problem am besten vorher: Der Bericht pr\xC3\xBC" "ft das von selbst, und danach ist es vielleicht weg.";
+  reload.action = [] { ReloadPicture(); };
+  if (CanReloadPicture()) top.push_back(std::move(reload));
 #endif
   // The start that tells where a wrong picture comes from (the owner, 2026-12-25: a photo shows that something is wrong, not
   // why). In that start the row leads back.
@@ -2479,16 +2542,9 @@ std::vector<MonitorScreen> ScreensInSdlOrder() {
   return screens;
 }
 
-}  // namespace
-
-bool SettingsMenuOpen() { return g_settings_open; }
-
-void ResolutionFromScreenIfAutomatic() {
-  if (!rex::cvar::GetFlagByName("settings_schema").empty()) return;  // the launcher shows the file's value
-  if (!rex::cvar::GetFlagByName("resolution").empty() || !CvarOn("fullscreen")) return;
-  // The mode in pixels of the screen the game opens on (`monitor`, MonitorSetting; else the
-  // primary one), whatever its scaling (under Gamescope: its output). A second screen with another
-  // size or shape would otherwise get the main one's picture.
+// The mode in pixels of the screen the game opens on (`monitor`, MonitorSetting; else the primary one), whatever its scaling
+// (under Gamescope: its output). None when the system doesn't say.
+portal::PixelSize GameScreenSize() {
   int width = 0, height = 0;
   const int chosen = std::atoi(rex::cvar::GetFlagByName("monitor").c_str());
   const std::vector<MonitorScreen> screens = ScreensInSdlOrder();
@@ -2504,16 +2560,42 @@ void ResolutionFromScreenIfAutomatic() {
     DEVMODEW mode = {};
     mode.dmSize = sizeof(mode);
     if (!EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &mode) || !mode.dmPelsWidth || !mode.dmPelsHeight) {
-      return;
+      return {};
     }
     width = int(mode.dmPelsWidth);
     height = int(mode.dmPelsHeight);
   }
 #endif
-  if (width <= 0 || height <= 0) return;
-  const std::string size = std::to_string(width) + "x" + std::to_string(height);
+  return {width, height};
+}
+
+}  // namespace
+
+bool SettingsMenuOpen() { return g_settings_open; }
+
+void ResolutionFromScreenIfAutomatic() {
+  if (!rex::cvar::GetFlagByName("settings_schema").empty()) return;  // the launcher shows the file's value
+  if (!rex::cvar::GetFlagByName("resolution").empty() || !CvarOn("fullscreen")) return;
+  // Not simply the main screen: a second one with another size or shape would get that one's picture.
+  const portal::PixelSize screen = GameScreenSize();
+  if (!screen) return;
+  const std::string size = portal::SizeText(screen);
   rex::cvar::SetFlagByName("resolution", size.c_str());
   REXLOG_INFO("Settings menu: resolution automatic in fullscreen, the screen's {}", size);
+}
+
+Setting MenuLanguageSetting() {
+  Setting s{"menu_language", "Menu language", "Men\xC3\xBCsprache",
+            "Only for the menus this version adds, like this one: the language of the game itself comes from its disc.\n"
+            "Automatic: the language of the game, or that of Windows if your disc doesn't have it.",
+            "Nur f\xC3\xBCr die Men\xC3\xBCs, die diese Fassung mitbringt, wie dieses hier: Die Sprache des Spiels selbst kommt "
+            "von der Disc.\n"
+            "Automatisch: die Sprache des Spiels, oder die von Windows, wenn deine Disc sie nicht hat.",
+            {{"auto", "Automatic", "Automatisch"}}};
+  for (const std::string& name : texts::Languages()) {
+    s.options.push_back({name, texts::OwnName(name), texts::OwnName(name)});
+  }
+  return s;
 }
 
 Setting MonitorSetting() {
@@ -2542,6 +2624,7 @@ Setting MonitorSetting() {
   const int saved = std::atoi(rex::cvar::GetFlagByName("monitor").c_str());
   if (saved > int(screens.size())) {
     const std::string number = std::to_string(saved);
+    // texts: "not connected"
     monitor.options.push_back({number, number + ": not connected", number + ": nicht angeschlossen"});
   }
   return monitor;

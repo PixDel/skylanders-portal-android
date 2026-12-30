@@ -13,6 +13,7 @@
 #include <optional>
 #include <vector>
 
+#include "portal/guest_marks.h"
 #include "portal/network_figures.h"
 #include "portal/portal_device.h"
 
@@ -37,6 +38,15 @@ int32_t NetworkGuestFigureOn(int guest);
 // and file name; the add-on gets a new list when the guest joins again). UI thread.
 void PickNetworkFigure(int guest, uint32_t user, const portal::NetworkGuestFigure& figure,
                        const std::vector<int>& slots);
+
+// Guest slot `guest`'s own favourites, picked versions, pins and last played ones (portal/guest_marks.h); none until they came,
+// and with an older add-on on either side: then their menu is as before. Any thread.
+std::optional<portal::GuestMarks> NetworkGuestMarks(int guest);
+// How often the add-on wrote guest slot `guest`'s figure list, 0 without its block: with another count it is another guest, or the
+// places in the list are others. Any thread.
+uint32_t NetworkGuestListCount(int guest);
+// One change in the guest's menu: here at once, and through the add-on into the guest's own files. Nothing without marks.
+void ChangeNetworkGuestMarks(int guest, const portal::GuestMarkChange& change);
 
 // The guest slot whose figure this is on portal slot `portal_slot`, -1 for none. By the slot it went on, not by its tag
 // alone: two guests may play copies of one figure. The slot stays the figure's while the portal menu holds it lifted

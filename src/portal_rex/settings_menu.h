@@ -136,6 +136,8 @@ void ResolutionFromScreenIfAutomatic();
 // name and size; a number saved for a screen that isn't connected now stays listed as such (the SDK
 // then opens on the main one).
 Setting MonitorSetting();
+// The language of our own menus (menu_language), for the Game page under the game's own language.
+Setting MenuLanguageSetting();
 
 // "Arrange" for the on-screen controls (Android): every button and the stick dragged where the thumbs want them
 // (rex::input::touch::StartLayoutEdit), kept in touch_layout.

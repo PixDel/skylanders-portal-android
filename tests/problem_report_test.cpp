@@ -79,15 +79,17 @@ int main() {
   Age(exe / L"logs" / L"exe_2.log", 25);
   Age(work / L"logs" / L"work_2.log", 35);
 
-  // Four notes, so the oldest is left out too.
+  // Five notes, so the oldest is left out too.
   WriteFile(work / L"logs" / L"problem-work-new.txt", "NOTE work new\n");
   WriteFile(work / L"logs" / L"problem-work-old.txt", "NOTE work old\n");
   WriteFile(exe / L"logs" / L"problem-exe-new.txt", "NOTE exe new\n");
   WriteFile(exe / L"logs" / L"problem-exe-old.txt", "NOTE exe old\n");
+  WriteFile(exe / L"logs" / L"problem-exe-oldest.txt", "NOTE exe oldest\n");
   Age(work / L"logs" / L"problem-work-new.txt", 0);
   Age(exe / L"logs" / L"problem-exe-new.txt", 10);
   Age(work / L"logs" / L"problem-work-old.txt", 30);
   Age(exe / L"logs" / L"problem-exe-old.txt", 40);
+  Age(exe / L"logs" / L"problem-exe-oldest.txt", 50);
 
   const std::vector<std::pair<std::string, std::string>> words = {
       {"C:\\Users\\TestPlayer", "%USERPROFILE%"},
@@ -102,6 +104,7 @@ int main() {
       "testgame/notes/problem-work-new.txt",
       "testgame/notes/problem-exe-new.txt",
       "testgame/notes/problem-work-old.txt",
+      "testgame/notes/problem-exe-old.txt",
       "testgame/logs/big.log",
       "testgame/logs/exe_1.log",
       "testgame/logs/work_1.log",
@@ -111,7 +114,8 @@ int main() {
   CHECK(names == expected);
 
   CHECK(PartText(report, "info") ==
-        "Game: testgame\nMade by the game's Report a problem (without Core of Light)\n");
+        "Game: testgame\nMade by the game's Report a problem (without Core of Light)\n"
+        "Attached to a GitHub issue, everybody can open this file. It holds this text and pictures of the game, no game files.\n");
 
   const std::string settings = PartText(report, "testgame/testgame.toml");
   CHECK(settings.find("settings = \"on\"") != std::string::npos);
@@ -359,6 +363,10 @@ int main() {
                          "")
               .find("Controllers: 1. Some Pad (054C:0CE6, USB); 2. Some Pad (054C:0CE6, Bluetooth), left out: the same "
                     "controller as 1\n") != std::string::npos);
+
+    CHECK(summary.find("Graphics memory") == std::string::npos);  // an older game's log
+    CHECK(SessionSummary("testgame", {at + "Graphics memory: 4096 MB on the card; 3D scene 1280x720 at 4x\n"}, "")
+              .find("Graphics memory at the start: 4096 MB on the card; 3D scene 1280x720 at 4x\n") != std::string::npos);
 
     // The last events with their time: each level once, no other lines, the newest 20.
     CHECK(summary.find("Last events:\n  03:04:05 Level: Level_1\n  03:04:05 Level: Level_2\n") != std::string::npos);
