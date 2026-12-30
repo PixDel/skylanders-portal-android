@@ -699,6 +699,12 @@ constexpr ImU32 kNoButtonColour = IM_COL32(112, 124, 160, 255);  // a function t
 // lines beside the pictures (a text that doesn't fit gets more room or fewer words instead); the list's row and heading.
 constexpr float kHelpSize = 21, kSmallest = 19, kRowHeight = 58, kHeadingHeight = 44;
 float SmallText() { return S(NewLook() ? kSmallest : 18); }
+// A choice's button under the explanation, and from one line of them to the next: large enough for a finger on Android.
+#if defined(__ANDROID__)
+constexpr float kChoice = 52, kChoiceLine = 62;
+#else
+constexpr float kChoice = 34, kChoiceLine = 42;
+#endif
 
 bool CvarOn(const char* name) {
   const std::string v = rex::cvar::GetFlagByName(name);
@@ -886,6 +892,14 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
     } else {
       DrawRows(dl, {page.a.x, top}, {list_right, page.b.y});
       DrawInfo(dl, {list_right + S(classic ? 30 : 46), top}, page.b);
+    }
+    // A swipe sideways turns the page, as LB and RB do.
+    if (!confirm_ && !ask_ && listen_cvar_.empty()) {
+      if (const int turn = Swiped({page.a.x, top}, page.b)) {
+        Actions swipe;
+        (turn > 0 ? swipe.next_page : swipe.prev_page) = true;
+        HandleInput(swipe);
+      }
     }
     DrawFooter(dl, page);
     if (confirm_) DrawConfirm(dl, {0, 0}, {W, H});
@@ -1335,21 +1349,28 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
     }
     const float list_h = b.y - a.y + gap;
     // The chosen row stays in view when it changes, then the wheel and the ends (ScrollList).
+    const size_t last_first = setting_look::FirstShowing(heights, count - 1, list_h);
+    const bool takes = !confirm_ && !ask_ && listen_cvar_.empty();
+    DragList(scroll_, shift_, followed_row_, row_, last_first, [&](size_t i) { return heights[std::min(i, count - 1)]; }, takes, a, b);
     if (followed_row_ != row_) {
       followed_row_ = row_;
       scroll_ = std::max(std::min(scroll_, row_), setting_look::FirstShowing(heights, row_, list_h));
     }
-    const size_t last_first = setting_look::FirstShowing(heights, count - 1, list_h);
-    ScrollList(scroll_, followed_row_, wheel_, row_, 1, last_first + 1, !confirm_ && !ask_ && listen_cvar_.empty(), a, b,
-               row_h + gap);
+    ScrollList(scroll_, followed_row_, wheel_, row_, 1, last_first + 1, takes);
     const size_t visible = setting_look::RowsFitting(heights, scroll_, list_h);
-    float next_y = a.y;
-    for (size_t i = scroll_; i < page->settings.size() && i < scroll_ + visible; ++i) {
+    // By touch the list moves by pixels: rows are cut at its ends, and what stands before a page's first row only does
+    // there, not before the first one shown (it would jump as rows go by).
+    const bool smooth = shift_ > 0.0f || TouchUsed();
+    const size_t top = smooth ? 0 : scroll_;
+    std::optional<ClipTo> clip;
+    if (smooth) clip.emplace(dl, ImVec2{a.x - S(20), a.y - (scroll_ || shift_ > 0.0f ? 0.0f : S(8))}, ImVec2{b.x + S(6), b.y});
+    float next_y = a.y - shift_;
+    for (size_t i = scroll_; i < page->settings.size() && (smooth ? next_y < b.y : i < scroll_ + visible); ++i) {
       const Setting& s = page->settings[i];
       const auto heading = classic ? setting_look::kNoHeading : setting_look::HeadingAbove(i, count, look);
       if (heading) {
         const setting_look::Heading& words = setting_look::kHeadings[heading];
-        OutlinedLabel(dl, BoldFont(), S(20), {a.x + S(20), next_y + (i > scroll_ ? S(13) : S(4))}, Rgba(143, 182, 234),
+        OutlinedLabel(dl, BoldFont(), S(20), {a.x + S(20), next_y + (i > top ? S(13) : S(4))}, Rgba(143, 182, 234),
                       Tr(words.en, words.de), S(1.2f));
         next_y += heading_h;
       }
@@ -1358,10 +1379,9 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
       // The middle of what a row shows: the stone bar's inside sits a little above the bar's own middle.
       const float row_mid = r0.y + (classic ? row_h / 2 : S(27.5f));
       const bool active = i == row_;
-      if (!confirm_ && !ask_ && ImGui::IsMouseHoveringRect(r0, r1) &&
-          (ImGui::GetIO().MouseDelta.x != 0.0f || ImGui::GetIO().MouseDelta.y != 0.0f)) {
-        row_ = i;
-      }
+      // The mouse chooses by pointing, a finger by a tap: under a finger that scrolls the choice stays.
+      const bool tapped = takes && ImGui::GetFrameCount() != dialog_tap_frame_ && OverRow(r0, r1, a, b) && Tapped();
+      if ((takes && MouseHovers(r0, r1, a, b)) || tapped) row_ = i;
       const bool enabled = Enabled(s);
       // Readable on the blue row too, and over the game's picture; not see-through there: the words' dark edge would
       // darken them.
@@ -1383,11 +1403,11 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
         }
       } else if (active) {
         DrawStoneRow(dl, r0, r1);
-      } else if (i > scroll_ && !heading && i != row_ + 1) {
+      } else if (i > top && !heading && i != row_ + 1) {
         dl->AddLine({r0.x + S(70), r0.y}, {r1.x - S(20), r0.y}, Rgba(130, 165, 240, 38), S(1));
       }
       // The same symbol again right under it says nothing: only the first of them has it.
-      const bool repeated = i > scroll_ && !heading && std::string_view(look(i).symbol) == look(i - 1).symbol;
+      const bool repeated = i > top && !heading && std::string_view(look(i).symbol) == look(i - 1).symbol;
       if (!classic && !repeated) {
         DrawSettingSymbol(dl, look(i).symbol, {r0.x + S(40), row_mid}, S(27),
                           !enabled ? greyed : active ? kWhite : Rgba(176, 200, 240));
@@ -1415,7 +1435,7 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
           const ImVec2 ts = TextSize(BoldFont(), S(21), go);
           Label(dl, BoldFont(), S(21), {r1.x - S(24) - ts.x, CapCentredY(row_mid, S(21))}, kGold, go);
         }
-        if (!confirm_ && !ask_ && ImGui::GetFrameCount() != dialog_tap_frame_ && ImGui::IsMouseHoveringRect(r0, r1) && Tapped()) {
+        if (tapped) {
           RunAction(s);
           return;
         }
@@ -1481,9 +1501,9 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
                                {c.x - dir * w + dir * S(1), c.y + h}};
         dl->AddPolyline(pts, 3, arrow, 0, S(3));
       }
-      if (!confirm_ && !ask_ && ImGui::GetFrameCount() != dialog_tap_frame_ && listen_cvar_.empty() &&
-          ImGui::IsMouseHoveringRect(v0, v1) && Tapped()) {
-        row_ = i;
+      // A finger's first tap on a row with several choices only chooses the row: its arrows and choices show up then.
+      const bool shows_first = TouchUsed() && !active && options.size() > 2;
+      if (tapped && !shows_first && ImGui::IsMouseHoveringRect(v0, v1)) {
         if (s.key_bind) {
           listen_cvar_ = s.cvar;
         } else {
@@ -1491,11 +1511,17 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
         }
       }
     }
+    clip.reset();
     const size_t total = page->settings.size();
-    if (total > visible) {
+    if (total > visible || last_first > 0) {
       const float track_h = b.y - a.y;
-      const float thumb_h = track_h * float(visible) / float(total);
-      const float thumb_y = a.y + track_h * float(scroll_) / float(total);
+      float above = shift_, all = 0.0f;
+      for (size_t i = 0; i < total; ++i) {
+        if (i < scroll_) above += heights[i];
+        all += heights[i];
+      }
+      const float thumb_h = track_h * std::min(1.0f, track_h / all);
+      const float thumb_y = a.y + std::min(track_h * above / all, track_h - thumb_h);
       dl->AddRectFilled({b.x + S(8), thumb_y}, {b.x + S(14), thumb_y + thumb_h},
                         Rgba(255, 255, 255, 90), S(3));
     }
@@ -1503,12 +1529,12 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
 
   // How high the buttons with a setting's choices get between x0 and x1 (as DrawInfo lays them out).
   static float ChoicesHeight(const Setting& s, float x0, float x1) {
-    float x = x0, h = S(54);
+    float x = x0, h = S(kChoice + 20);
     for (const auto& option : OptionsOf(s)) {
       const float w = TextSize(BoldFont(), SmallText(), Tr(option.en, option.de)).x;
       if (x + w + S(28) > x1) {
         x = x0;
-        h += S(42);
+        h += S(kChoiceLine);
       }
       x += w + S(40);
     }
@@ -1650,23 +1676,23 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
         const ImVec2 ts = TextSize(BoldFont(), SmallText(), text);
         if (x + ts.x + S(28) > b.x - S(24)) {
           x = a.x + S(24);
-          y += S(42);
+          y += S(kChoiceLine);
         }
         const bool current = int(i) == index;
-        const ImVec2 c0{x, y}, c1{x + ts.x + S(28), y + S(34)};
+        const ImVec2 c0{x, y}, c1{x + ts.x + S(28), y + S(kChoice)};
         const bool over = !confirm_ && !ask_ && Enabled(*s) && ImGui::IsMouseHoveringRect(c0, c1);
         if (NewLook()) {
           dl->AddRectFilled(c0, c1, current ? Rgba(47, 99, 184) : over ? Rgba(38, 62, 118) : Rgba(16, 30, 68), S(8));
           if (current) dl->AddRect(c0, c1, kGold, S(8), 0, S(2));
         } else {
-          dl->AddRectFilled(c0, c1, current ? kGold : Rgba(255, 255, 255, 30), S(17));
+          dl->AddRectFilled(c0, c1, current ? kGold : Rgba(255, 255, 255, 30), S(kChoice / 2));
         }
-        Label(dl, BoldFont(), SmallText(), {x + S(14), NewLook() ? CapCentredY(y + S(17), SmallText()) : y + S(6)},
+        Label(dl, BoldFont(), SmallText(), {x + S(14), NewLook() ? CapCentredY(y + S(kChoice / 2), SmallText()) : y + S(kChoice / 2 - 11)},
               !current ? kWhite : NewLook() ? kGold : kInk, text);
-        if (over && !current && ImGui::IsMouseClicked(0)) wanted = index < 0 ? int(i) + 1 : int(i) - index;
+        if (over && !current && (TouchUsed() ? Tapped() : ImGui::IsMouseClicked(0))) wanted = index < 0 ? int(i) + 1 : int(i) - index;
         x += ts.x + S(40);
       }
-      y += S(54);
+      y += S(kChoice + 20);
     }
     if (ApplyLater(*s) && !s->launcher_only) {  // a launcher-only row can't change here
       const char* text = Pending(*s) ? Tr("Changed: applies at the next start",
@@ -1937,6 +1963,7 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
   size_t page_first_ = 0;  // the first page tab shown while the row scrolls (DrawTabRow)
   size_t row_ = 0;
   size_t scroll_ = 0;
+  float shift_ = 0.0f;  // how far the first shown row is scrolled out (DragList)
   size_t followed_row_ = SIZE_MAX;
   float wheel_ = 0.0f;
   Clock::time_point open_time_ = Clock::now();

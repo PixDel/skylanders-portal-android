@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -118,10 +119,38 @@ ImTextureID ResolutionStepsTexture();
 void ScrollList(size_t& first, size_t& followed, float& wheel, size_t chosen, size_t visible,
                 size_t total, bool wheel_on);
 
-// ScrollList, and a finger (or the mouse) dragged up or down over the list's area [a, b] moves it a row per
-// `pitch` pixels, like a phone's list. While a drag moves the list the hovered row doesn't pull it back. UI thread.
-void ScrollList(size_t& first, size_t& followed, float& wheel, size_t chosen, size_t visible,
+// A finger (or the mouse) dragged up or down over a list's area [a, b] moves it like a phone's: pixel by pixel, and it
+// glides on after a flick. `shift` is how many pixels of the first row are above the area, so rows are drawn from
+// a.y - shift on and cut to the area; `height(i)` is row i's height with its gap, `last_first` the first row when the
+// list is at its end. What the pointer chose isn't scrolled to (`followed`), what the keys or the pad chose is. Call it
+// before ScrollList. UI thread.
+void DragList(size_t& first, float& shift, size_t& followed, size_t chosen, size_t last_first,
+              const std::function<float(size_t)>& height, bool on, ImVec2 a, ImVec2 b);
+
+// DragList and ScrollList for rows of one height.
+void ScrollList(size_t& first, float& shift, size_t& followed, float& wheel, size_t chosen, size_t visible,
                 size_t total, bool wheel_on, ImVec2 a, ImVec2 b, float pitch);
+
+// The pointer moved, was pressed or let go in this frame or the last one: a choice that changed is its choice.
+bool PointerChose();
+
+// Touch was used last, not a mouse. Lists then show the row cut off at their end too, and lists of choices act on a tap.
+bool TouchUsed();
+
+// A finger swiped sideways over [a, b] and let go: +1 to the left (the next page), -1 to the right, else 0.
+int Swiped(ImVec2 a, ImVec2 b);
+
+// Cuts what is drawn to an area while it lives.
+class ClipTo {
+ public:
+  ClipTo(ImDrawList* dl, ImVec2 a, ImVec2 b) : dl_(dl) { dl_->PushClipRect(a, b, true); }
+  ~ClipTo() { dl_->PopClipRect(); }
+  ClipTo(const ClipTo&) = delete;
+  ClipTo& operator=(const ClipTo&) = delete;
+
+ private:
+  ImDrawList* dl_;
+};
 
 // The mouse moved over [a, b] (and a list's area [list_a, list_b], when given): what was under it becomes the
 // choice. Not for a finger: touches choose by a tap, so that scrolling doesn't. UI thread.

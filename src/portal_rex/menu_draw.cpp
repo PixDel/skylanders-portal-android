@@ -717,44 +717,101 @@ void ScrollList(size_t& first, size_t& followed, float& wheel, size_t chosen, si
 }
 
 namespace {
-// The drag that scrolls a list (ScrollList with an area): the list it holds, where it started, whether it moved the
-// list. `scrolled` stays set until the frame after the button is let go, so that release isn't a tap (Tapped).
+// The list the pointer holds or let glide (DragList). `scrolled` stays set until the frame after the button is let go, so
+// that release isn't a tap (Tapped).
 struct ListDrag {
   const size_t* list = nullptr;
-  float start_y = 0.0f;
-  size_t start_first = 0;
-  bool scrolled = false;
-  int released_frame = -1;
+  bool held = false, scrolled = false;
+  float start_x = 0.0f, start_y = 0.0f, last_y = 0.0f;
+  float velocity = 0.0f;  // pixels per second, up is positive (the list moves on)
+  int released_frame = -10, pointer_frame = -10;
 } g_list_drag;
 }  // namespace
 
-void ScrollList(size_t& first, size_t& followed, float& wheel, size_t chosen, size_t visible,
-                size_t total, bool wheel_on, ImVec2 a, ImVec2 b, float pitch) {
+void DragList(size_t& first, float& shift, size_t& followed, size_t chosen, size_t last_first,
+              const std::function<float(size_t)>& height, bool on, ImVec2 a, ImVec2 b) {
   const ImGuiIO& io = ImGui::GetIO();
   ListDrag& d = g_list_drag;
-  if (wheel_on && pitch > 0.0f && ImGui::IsMouseClicked(0) && ImGui::IsMouseHoveringRect(a, b)) {
+  const bool by_pointer = PointerChose();
+  if (io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f || io.MouseDown[0] || ImGui::IsMouseReleased(0)) {
+    d.pointer_frame = ImGui::GetFrameCount();
+  }
+  if (chosen != followed && followed != SIZE_MAX && by_pointer) followed = chosen;
+  if (chosen != followed || (on && io.MouseWheel != 0.0f)) {  // ScrollList moves it, to a whole row
+    shift = 0.0f;
+    if (d.list == &first) d = ListDrag{.released_frame = d.released_frame, .pointer_frame = d.pointer_frame};
+    return;
+  }
+  if (on && ImGui::IsMouseClicked(0) && ImGui::IsMouseHoveringRect(a, b)) {
+    // A finger stops a gliding list; that is no tap on what happens to be there.
+    const bool stops = d.list == &first && std::fabs(d.velocity) > S(60);
     d.list = &first;
-    d.start_y = io.MousePos.y;
-    d.start_first = first;
-    d.scrolled = false;
+    d.held = true;
+    d.scrolled = stops;
+    d.start_x = io.MousePos.x;
+    d.start_y = d.last_y = io.MousePos.y;
+    d.velocity = 0.0f;
   }
-  if (d.list == &first) {
-    if (!wheel_on || !io.MouseDown[0]) {
-      d.list = nullptr;
-      if (d.scrolled) d.released_frame = ImGui::GetFrameCount();
-    } else {
-      const float dy = io.MousePos.y - d.start_y;
-      if (!d.scrolled && std::fabs(dy) > pitch * 0.25f) d.scrolled = true;
-      if (d.scrolled) {
-        const long long last = total > visible ? static_cast<long long>(total - visible) : 0;
-        const long long top = static_cast<long long>(d.start_first) - std::llround(dy / pitch);
-        first = static_cast<size_t>(std::clamp(top, 0LL, last));
-        followed = chosen;  // the row under the finger changes as it moves: not followed
-        return;
-      }
+  if (d.list != &first) return;
+  if (!on) {
+    d.list = nullptr;
+    d.held = false;
+    return;
+  }
+  const float dt = std::max(io.DeltaTime, 1.0f / 240.0f);
+  float move = 0.0f;
+  if (d.held && io.MouseDown[0]) {
+    // Some slack, so that a tap that wobbles stays a tap; a sideways swipe doesn't scroll.
+    const float dx = std::fabs(io.MousePos.x - d.start_x), dy = std::fabs(io.MousePos.y - d.start_y);
+    if (!d.scrolled && dy > S(18) && dy > dx) {
+      d.scrolled = true;
+      d.last_y = io.MousePos.y;
     }
+    if (d.scrolled) {
+      move = d.last_y - io.MousePos.y;
+      d.last_y = io.MousePos.y;
+      d.velocity = 0.6f * d.velocity + 0.4f * move / dt;
+    }
+  } else if (d.held) {
+    d.held = false;
+    if (d.scrolled) d.released_frame = ImGui::GetFrameCount();
+    if (std::fabs(d.velocity) < S(60)) d.velocity = 0.0f;
+  } else if (d.velocity != 0.0f) {
+    move = d.velocity * dt;
+    d.velocity *= std::exp(-4.0f * dt);
+    if (std::fabs(d.velocity) < S(20)) d.velocity = 0.0f;
   }
+  if (move == 0.0f) return;
+  shift += move;
+  while (shift < 0.0f && first > 0) shift += height(--first);
+  while (first < last_first && shift >= height(first)) shift -= height(first++);
+  if (shift < 0.0f || first >= last_first) {  // an end
+    first = std::min(first, last_first);
+    shift = 0.0f;
+    if (!d.held) d.velocity = 0.0f;
+  }
+}
+
+void ScrollList(size_t& first, float& shift, size_t& followed, float& wheel, size_t chosen, size_t visible,
+                size_t total, bool wheel_on, ImVec2 a, ImVec2 b, float pitch) {
+  DragList(first, shift, followed, chosen, total > visible ? total - visible : 0, [pitch](size_t) { return pitch; }, wheel_on, a, b);
   ScrollList(first, followed, wheel, chosen, visible, total, wheel_on);
+  if (total <= visible) shift = 0.0f;
+}
+
+bool PointerChose() { return ImGui::GetFrameCount() - g_list_drag.pointer_frame <= 1; }
+
+bool TouchUsed() { return ImGui::GetIO().MouseSource == ImGuiMouseSource_TouchScreen; }
+
+int Swiped(ImVec2 a, ImVec2 b) {
+  const ImGuiIO& io = ImGui::GetIO();
+  const ListDrag& d = g_list_drag;
+  if (!TouchUsed() || !ImGui::IsMouseReleased(0) || (d.scrolled && (d.held || d.released_frame == ImGui::GetFrameCount()))) return 0;
+  const ImVec2 from = io.MouseClickedPos[0];
+  if (from.x < a.x || from.x > b.x || from.y < a.y || from.y > b.y) return 0;
+  const float dx = io.MousePos.x - from.x, dy = io.MousePos.y - from.y;
+  if (std::fabs(dx) < S(140) || std::fabs(dx) < 2.0f * std::fabs(dy) || std::fabs(dx) > S(4000)) return 0;
+  return dx < 0.0f ? 1 : -1;
 }
 
 bool MouseHovers(ImVec2 a, ImVec2 b) {
@@ -776,7 +833,7 @@ bool Tapped() {
   // Let go far from where it went down: a swipe (Android's back gesture from the edge too), no tap.
   if (ImGui::GetIO().MouseDragMaxDistanceSqr[0] > 32.0f * 32.0f) return false;
   const ListDrag& d = g_list_drag;
-  if (d.list && d.scrolled) return false;
+  if (d.held && d.scrolled) return false;
   return !(d.scrolled && d.released_frame >= ImGui::GetFrameCount() - 1);
 }
 

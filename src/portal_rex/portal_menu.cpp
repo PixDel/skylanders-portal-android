@@ -8155,6 +8155,7 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
   // A picture the mouse can point at and click; the chosen one afterwards.
   bool FaceMouse(ImVec2 c, float r, bool chosen) {
     if (state_ != State::kBrowsing) return chosen;
+    if (!ImGui::IsMouseHoveringRect(field_a_, field_b_, false)) return chosen;  // cut off there
     const ImVec2 a{c.x - r, c.y - r}, b{c.x + r, c.y + r};
     return MouseSelects(a, b) ||
            (ImGui::IsMouseHoveringRect(a, b) && (Tapped() || ImGui::IsMouseClicked(1))) || chosen;
@@ -8162,7 +8163,7 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
 
   void DrawScrollThumb(ImDrawList* dl, float x, float top, float bottom, size_t rows, size_t visible) {
     if (rows <= visible) return;
-    const float h = bottom - top, y = top + h * float(scroll_row_) / float(rows);
+    const float h = bottom - top, y = top + h * (float(scroll_row_) + scroll_part_) / float(rows);
     dl->AddRectFilled({x, y}, {x + S(6), y + h * float(visible) / float(rows)}, Rgba(255, 255, 255, 90), S(3));
   }
 
@@ -8187,11 +8188,16 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
     columns_ = 1;
     if (selected_ != followed_card_) {
       followed_card_ = selected_;
-      followed_row_ = SIZE_MAX;
+      if (!PointerChose()) followed_row_ = SIZE_MAX;
     }
-    ScrollList(scroll_row_, followed_row_, wheel_, selected_, visible, longest, state_ == State::kBrowsing,
+    ScrollList(scroll_row_, scroll_shift_, followed_row_, wheel_, selected_, visible, longest, state_ == State::kBrowsing,
                {a.x, top}, b, row_h);
-    const float column_end = std::min(b.y, top + float(std::min(visible, longest)) * row_h - S(12));
+    scroll_part_ = scroll_shift_ / row_h;
+    const bool smooth = scroll_shift_ > 0.0f || TouchUsed();
+    const size_t shown = visible + (smooth ? 2 : 0);
+    field_a_ = {a.x, top - S(14)};
+    field_b_ = b;
+    const float column_end = smooth && longest > visible ? b.y : std::min(b.y, top + float(std::min(visible, longest)) * row_h - S(12));
     for (size_t e = 0; e < cols; ++e) {
       const float x = a.x + (float(e) + 0.5f) * step;
       const Element element = tab.elements[e];
@@ -8208,8 +8214,10 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
       }
       const auto& row = tab.rows[e];
       const bool shown_guest = library_.FromGuest();
-      for (size_t i = scroll_row_; i < row.size() && i < scroll_row_ + visible; ++i) {
-        const ImVec2 c{x, top + (float(i - scroll_row_) + 0.5f) * row_h - S(12)};
+      std::optional<ClipTo> clip;
+      if (smooth) clip.emplace(dl, ImVec2{a.x - S(12), top - S(14)}, ImVec2{b.x + S(12), b.y});
+      for (size_t i = scroll_row_; i < row.size() && i < scroll_row_ + shown; ++i) {
+        const ImVec2 c{x, top + (float(i - scroll_row_) + 0.5f) * row_h - S(12) - scroll_shift_};
         if (FaceMouse(c, r, false)) {
           element_ = e;
           selected_ = i;
@@ -8316,15 +8324,26 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
     while (visible > 1 && !fits(visible)) --visible;
     if (selected_ != followed_card_) {
       followed_card_ = selected_;
-      followed_row_ = SIZE_MAX;
+      if (!PointerChose()) followed_row_ = SIZE_MAX;
     }
-    ScrollList(scroll_row_, followed_row_, wheel_, grid.Cell(std::min(selected_, count - 1)).first, visible, rows,
-               state_ == State::kBrowsing, a, b, row_h);
+    const size_t chosen_row = grid.Cell(std::min(selected_, count - 1)).first;
+    DragList(scroll_row_, scroll_shift_, followed_row_, chosen_row, rows > visible ? rows - visible : 0,
+             [&](size_t row) { return row_h + headings(row, row + 1); }, state_ == State::kBrowsing, a, b);
+    ScrollList(scroll_row_, followed_row_, wheel_, chosen_row, visible, rows, state_ == State::kBrowsing);
+    if (rows <= visible) scroll_shift_ = 0.0f;
+    scroll_part_ = scroll_shift_ / (row_h + headings(scroll_row_, scroll_row_ + 1));
+    const bool smooth = scroll_shift_ > 0.0f || TouchUsed();
+    const size_t shown = visible + (smooth ? 2 : 0);
+    const float from_y = a.y - scroll_shift_;
+    field_a_ = {a.x, a.y};
+    field_b_ = b;
+    std::optional<ClipTo> clip;
+    if (smooth) clip.emplace(dl, ImVec2{a.x - S(12), a.y}, ImVec2{b.x + S(12), b.y});
     for (size_t s = 0; s < FieldGrid::kSections; ++s) {
       const size_t row = grid.FirstRow(s);
-      if (!headed(s) || row < scroll_row_ || row >= scroll_row_ + visible) continue;
+      if (!headed(s) || row < scroll_row_ || row >= scroll_row_ + shown) continue;
       OutlinedLabel(dl, BoldFont(), S(24),
-                    {a.x + step * 0.5f - r, a.y + float(row - scroll_row_) * row_h + headings(scroll_row_, row) + S(12)}, kDim,
+                    {a.x + step * 0.5f - r, from_y + float(row - scroll_row_) * row_h + headings(scroll_row_, row) + S(12)}, kDim,
                     T(s == 0   ? Text::kSidekicksTab
                       : s == 1 ? Text::kItems
                       : s == 2 ? Text::kAdventurePacks
@@ -8333,10 +8352,10 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
     }
     const size_t shown_tab = tab_, shown_row = element_;
     const bool shown_guest = library_.FromGuest();
-    for (size_t i = grid.At(scroll_row_, 0); i < count && grid.Cell(i).first < scroll_row_ + visible; ++i) {
+    for (size_t i = grid.At(scroll_row_, 0); i < count && grid.Cell(i).first < scroll_row_ + shown; ++i) {
       const auto [row, col] = grid.Cell(i);
       const ImVec2 c{a.x + (float(col) + 0.5f) * step,
-                     a.y + float(row - scroll_row_) * row_h + headings(scroll_row_, row + 1) + r + S(14)};
+                     from_y + float(row - scroll_row_) * row_h + headings(scroll_row_, row + 1) + r + S(14)};
       if (FaceMouse(c, r, false)) {
         selected_ = i;
         if (Tapped()) {
@@ -8399,6 +8418,7 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
         from = to < name.size() ? to + 1 : name.size();
       }
     }
+    clip.reset();
     DrawScrollThumb(dl, a.x + float(columns_) * step + S(6), a.y, b.y, rows, visible);
   }
 
@@ -8701,27 +8721,29 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
     // Another card in the same row brings that row back into view too.
     if (selected_ != followed_card_) {
       followed_card_ = selected_;
-      followed_row_ = SIZE_MAX;
+      if (!PointerChose()) followed_row_ = SIZE_MAX;
     }
-    ScrollList(scroll_row_, followed_row_, wheel_, selected_ / columns_, rows_visible,
+    ScrollList(scroll_row_, scroll_shift_, followed_row_, wheel_, selected_ / columns_, rows_visible,
                (count + columns_ - 1) / columns_, state_ == State::kBrowsing, area0, grid1, card_h + gap);
 
     dl->PushClipRect({area0.x - S(8), area0.y - S(8)}, {grid1.x + S(8), grid1.y}, true);
     const size_t shown_tab = tab_, shown_row = element_, first_row = scroll_row_;
+    const size_t rows_shown = rows_visible + (scroll_shift_ > 0.0f || TouchUsed() ? 2 : 0);
     const bool shown_guest = library_.FromGuest();
-    for (size_t i = first_row * columns_; i < count && i < (first_row + rows_visible) * columns_; ++i) {
+    for (size_t i = first_row * columns_; i < count && i < (first_row + rows_shown) * columns_; ++i) {
       const size_t row = i / columns_ - first_row, col = i % columns_;
-      const ImVec2 a{area0.x + col * (card_w + gap), area0.y + row * (card_h + gap)};
+      const ImVec2 a{area0.x + col * (card_w + gap), area0.y + row * (card_h + gap) - scroll_shift_};
       const ImVec2 b{a.x + card_w, a.y + card_h};
       if (state_ == State::kBrowsing) {
-        if (MouseSelects(a, b)) selected_ = i;
-        if (ImGui::IsMouseHoveringRect(a, b) && Tapped()) {
+        const bool over = OverRow(a, b, {area0.x - S(8), area0.y}, {grid1.x + S(8), grid1.y});
+        if (over && MouseSelects(a, b)) selected_ = i;
+        if (over && Tapped()) {
           selected_ = i;
           Activate();
           // An item kept for the next Skylander goes back to the first tab: `count` is this one's.
           if (tab_ != shown_tab || element_ != shown_row || library_.FromGuest() != shown_guest) break;
         }
-        if (ImGui::IsMouseHoveringRect(a, b) && ImGui::IsMouseClicked(1)) {
+        if (over && ImGui::IsMouseClicked(1)) {
           selected_ = i;
           StepVersion();
         }
@@ -8742,7 +8764,7 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
     if (total_rows > rows_visible) {
       const float track_h = grid1.y - area0.y;
       const float thumb_h = track_h * float(rows_visible) / float(total_rows);
-      const float thumb_y = area0.y + track_h * float(scroll_row_) / float(total_rows);
+      const float thumb_y = area0.y + track_h * (float(scroll_row_) + scroll_shift_ / (card_h + gap)) / float(total_rows);
       dl->AddRectFilled({grid1.x + S(12), thumb_y}, {grid1.x + S(18), thumb_y + thumb_h},
                         Rgba(255, 255, 255, 90), S(3));
     }
@@ -9329,18 +9351,21 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
     const bool trap_list = std::any_of(choices_.begin(), choices_.end(), [](const Choice& c) { return c.villain; });
     Label(dl, BoldFont(), S(28), {a.x + S(28), a.y + S(22)}, kGold,
           T(trap_list ? Text::kChooseTrap : Text::kChooseVersion));
-    ScrollList(choice_scroll_, followed_choice_, wheel_, choice_, visible, choices_.size(),
-               state_ == State::kChoosing, {a.x, a.y + S(78)}, b, row_h + S(8));
-    for (size_t i = choice_scroll_; i < choices_.size() && i < choice_scroll_ + visible; ++i) {
+    const ImVec2 list0{a.x, a.y + S(78)}, list1{b.x, a.y + S(78) + float(visible) * (row_h + S(8))};
+    ScrollList(choice_scroll_, choice_shift_, followed_choice_, wheel_, choice_, visible, choices_.size(),
+               state_ == State::kChoosing, list0, list1, row_h + S(8));
+    std::optional<ClipTo> clip;
+    if (choice_shift_ > 0.0f) clip.emplace(dl, list0, list1);
+    for (size_t i = choice_scroll_; i < choices_.size() && i < choice_scroll_ + visible + (clip ? 1 : 0); ++i) {
       const Choice& choice = choices_[i];
-      const ImVec2 r0{a.x + S(24), a.y + S(78) + (i - choice_scroll_) * (row_h + S(8))};
+      const ImVec2 r0{a.x + S(24), list0.y + (i - choice_scroll_) * (row_h + S(8)) - choice_shift_};
       const ImVec2 r1{b.x - S(24), r0.y + row_h};
       const bool active = i == choice_;
       if (state_ == State::kChoosing) {
         if (MouseSelects(r0, r1)) choice_ = i;
         // Not the second click of a double click: the first one, on the card, opened this list, and the line that came
         // up under the mouse was picked unseen (Core of Light #252: a new trap with a villain nobody asked for).
-        if (ImGui::IsMouseHoveringRect(r0, r1) && Tapped() &&
+        if (OverRow(r0, r1, list0, list1) && Tapped() &&
             ImGui::GetIO().MouseClickedLastCount[0] == 1 &&
             ImGui::GetFrameCount() != choices_frame_) {  // nor that first click itself: the list is drawn in its frame
           ConfirmChoice(choice);
@@ -10171,15 +10196,18 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
       Label(dl, BoldFont(), S(20), {a.x + S(28), a.y + S(84)}, kDim, T(Text::kNoBackups), tw);
       return;
     }
-    ScrollList(backup_scroll_, followed_backup_, wheel_, backup_, visible, backups_.size(), !backup_ask_,
-               {a.x, a.y + S(78)}, b, row_h + S(8));
-    for (size_t i = backup_scroll_; i < backups_.size() && i < backup_scroll_ + visible; ++i) {
-      const ImVec2 r0{a.x + S(24), a.y + S(78) + (i - backup_scroll_) * (row_h + S(8))};
+    const ImVec2 list0{a.x, a.y + S(78)}, list1{b.x, a.y + S(78) + float(visible) * (row_h + S(8))};
+    ScrollList(backup_scroll_, backup_shift_, followed_backup_, wheel_, backup_, visible, backups_.size(), !backup_ask_,
+               list0, list1, row_h + S(8));
+    std::optional<ClipTo> clip;
+    if (backup_shift_ > 0.0f) clip.emplace(dl, list0, list1);
+    for (size_t i = backup_scroll_; i < backups_.size() && i < backup_scroll_ + visible + (clip ? 1 : 0); ++i) {
+      const ImVec2 r0{a.x + S(24), list0.y + (i - backup_scroll_) * (row_h + S(8)) - backup_shift_};
       const ImVec2 r1{b.x - S(24), r0.y + row_h};
       const bool active = i == backup_;
       if (!backup_ask_) {
         if (MouseSelects(r0, r1)) backup_ = i;
-        if (ImGui::IsMouseHoveringRect(r0, r1) && Tapped()) {
+        if (OverRow(r0, r1, list0, list1) && Tapped()) {
           backup_ = i;
           AskRestore();
           return;
@@ -10188,6 +10216,7 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
       DrawListRow(dl, r0, r1, active);
       DrawBackupLine(dl, r0, r1, backups_[i]);
     }
+    clip.reset();
     if (backup_ask_) DrawRestoreAsk(dl, area0, area1);
   }
 
@@ -10345,6 +10374,7 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
   std::vector<BackupEntry> backups_;
   size_t backup_ = 0;
   size_t backup_scroll_ = 0;
+  float backup_shift_ = 0.0f;  // DragList's, as the two below
   float wheel_ = 0.0f;  // ScrollList's: the open list's part of a notch
   size_t followed_backup_ = SIZE_MAX;
   bool backup_ask_ = false;
@@ -10358,6 +10388,8 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
   size_t element_ = 0;  // row of the current tab
   size_t selected_ = 0;
   size_t scroll_row_ = 0;
+  float scroll_shift_ = 0.0f, scroll_part_ = 0.0f;  // the first row's part above the list: pixels, of its height
+  ImVec2 field_a_, field_b_;                        // where the pictures show (FaceMouse)
   size_t followed_row_ = SIZE_MAX;  // ScrollList's, for the cards
   size_t followed_card_ = SIZE_MAX;
   size_t columns_ = 1;
@@ -10367,6 +10399,7 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
   std::vector<Choice> choices_;
   size_t choice_ = 0;
   size_t choice_scroll_ = 0;
+  float choice_shift_ = 0.0f;
   size_t followed_choice_ = SIZE_MAX;  // ScrollList's, for the variants
   BuildHalf build_[2];  // the top grid, the bottom grid
   int build_focus_ = 0;
