@@ -197,8 +197,9 @@ void PlacePads(std::span<PadPlace> pads) {
   uint64_t taken = 0;  // bit n: slot n
   const auto bit = [](uint32_t slot) { return slot < 64 ? uint64_t(1) << slot : uint64_t(0); };
   for (const PadPlace& pad : pads) {
-    if (pad.in_play && !pad.left_out) taken |= bit(pad.slot);
+    if (pad.in_play && !pad.left_out && !pad.rests) taken |= bit(pad.slot);
   }
+  const bool resting = std::any_of(pads.begin(), pads.end(), [](const PadPlace& pad) { return pad.rests && !pad.left_out; });
   uint32_t left_out = 0;
   for (PadPlace& pad : pads) {
     if (pad.left_out) {
@@ -206,10 +207,31 @@ void PlacePads(std::span<PadPlace> pads) {
       pad.slot = pad.order;
       continue;
     }
-    if (pad.in_play) continue;
-    pad.slot = pad.order - std::min(left_out, pad.order);
+    if (pad.rests || pad.in_play) continue;
+    // Beside resting ones the first free slot: a new controller becomes player 1 while the other one is player 2.
+    pad.slot = resting ? 0 : pad.order - std::min(left_out, pad.order);
     while (taken & bit(pad.slot)) ++pad.slot;
     taken |= bit(pad.slot);
+  }
+  for (PadPlace& pad : pads) {
+    if (!pad.rests || pad.left_out) continue;
+    pad.slot = 0;
+    while (taken & bit(pad.slot)) ++pad.slot;
+    taken |= bit(pad.slot);
+  }
+}
+
+bool IsHandheldPad(const std::string& guid) {
+  return guid.size() == 32 && guid.compare(8, 4, "2020") == 0 && guid.compare(16, 4, "1201") == 0;
+}
+
+void NumberSameNames(std::span<std::string> names) {
+  std::map<std::string, int> count, given;
+  for (const std::string& name : names) ++count[name];
+  for (std::string& name : names) {
+    if (name.empty() || count[name] < 2) continue;
+    const int number = ++given[name];
+    name += " " + std::to_string(number);
   }
 }
 

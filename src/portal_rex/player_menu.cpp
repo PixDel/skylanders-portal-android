@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -103,9 +104,9 @@ void Move(const menu_input::ConnectedDevice& device, int delta) {
                               cols.ColumnOf(user) >= cols.Players());
   // The column, not the guest user: with a third player, user 3 is the Player 3 column (code review 2026-12-05).
   if (cols.ColumnOf(user) >= cols.Players()) {
-    REXLOG_INFO("Player menu: {} is not playing", device.keyboard ? "keyboard" : device.name);
+    REXLOG_INFO("Player menu: {} is not playing", device.keyboard ? "keyboard" : device.shown_name);
   } else {
-    REXLOG_INFO("Player menu: {} plays as player {}", device.keyboard ? "keyboard" : device.name,
+    REXLOG_INFO("Player menu: {} plays as player {}", device.keyboard ? "keyboard" : device.shown_name,
                 cols.ColumnOf(user) + 1);
   }
 }
@@ -212,6 +213,11 @@ class PlayerMenuDialog final : public rex::ui::ImGuiDialog {
       if (!pad) continue;
       released = released && PadState::Released(*pad);
       const PadEdges e = pads_[uint64_t(device.id)].Read(*pad);
+      const auto pushed = [](int axis) { return std::abs(axis) > 18000; };
+      if (!PadState::Released(*pad) || pushed(int16_t(pad->thumb_lx)) || pushed(int16_t(pad->thumb_ly)) ||
+          pushed(int16_t(pad->thumb_rx)) || pushed(int16_t(pad->thumb_ry))) {
+        used_at_[uint64_t(device.id)] = Clock::now();
+      }
       if (waiting_for_release_) continue;
       if (e.left || e.right || e.close || e.reset) UseKeyboardHints(device.keyboard);
       if (e.left) moves.push_back({&device, -1});
@@ -247,6 +253,17 @@ class PlayerMenuDialog final : public rex::ui::ImGuiDialog {
     const float gap = S(18);
     const uint32_t columns = Columns();
     const float col_w = (b.x - a.x - gap * float(columns - 1)) / float(columns);
+    // Every card of the fullest column has to fit: flat ones, the drawing beside the name, when the tall ones don't.
+    std::vector<int> cards(columns, 0);
+    for (const menu_input::ConnectedDevice& device : devices) {
+      if (const uint32_t column = ColumnOf(device.user); column < columns) ++cards[column];
+    }
+    const float most = float(std::max(1, *std::max_element(cards.begin(), cards.end())));
+    const float room = b.y - a.y - S(56 + 16 + 12);
+    const float card_gap = S(12);
+    const float fits = (room - card_gap * (most - 1)) / most;
+    const bool flat = fits < S(132);
+    const float card_h = flat ? std::clamp(fits, S(40), S(72)) : S(132);
     for (uint32_t column = 0; column < columns; ++column) {
       const ImVec2 c0{a.x + column * (col_w + gap), a.y}, c1{c0.x + col_w, b.y};
       const bool playing = column < Players();
@@ -268,27 +285,38 @@ class PlayerMenuDialog final : public rex::ui::ImGuiDialog {
       for (const menu_input::ConnectedDevice& device : devices) {
         if (ColumnOf(device.user) != column) continue;
         any = true;
-        const ImVec2 d0{c0.x + S(14), y}, d1{c1.x - S(14), y + S(132)};
-        GradientRect(dl, d0, d1, Rgba(52, 62, 120), Rgba(28, 34, 76), S(14));
-        dl->AddRect(d0, d1, device.reassigned ? kGold : Rgba(255, 255, 255, 50), S(14), 0,
-                    device.reassigned ? S(2.5f) : S(1.5f));
-        DrawDeviceIcon(dl, {(d0.x + d1.x) / 2, d0.y + S(44)}, S(92), device.keyboard,
-                       Rgba(225, 230, 245));
+        const ImVec2 d0{c0.x + S(14), y}, d1{c1.x - S(14), y + card_h};
+        // Lighter while it is used: which of two controllers with the same name is in whose hands.
+        const auto used = used_at_.find(uint64_t(device.id));
+        const bool in_use = used != used_at_.end() && Clock::now() - used->second < std::chrono::milliseconds(350);
+        GradientRect(dl, d0, d1, in_use ? Rgba(88, 104, 182) : Rgba(52, 62, 120),
+                     in_use ? Rgba(62, 74, 142) : Rgba(28, 34, 76), S(14));
+        dl->AddRect(d0, d1, in_use ? kWhite : device.reassigned ? kGold : Rgba(255, 255, 255, 50), S(14), 0,
+                    in_use || device.reassigned ? S(2.5f) : S(1.5f));
+        const float middle = (d0.y + d1.y) / 2;
+        const float icon_w = flat ? std::min(S(60), card_h * 1.1f) : S(92);
+        const ImVec2 icon = flat ? ImVec2{d0.x + S(36) + icon_w / 2, middle} : ImVec2{(d0.x + d1.x) / 2, d0.y + S(44)};
+        DrawDeviceIcon(dl, icon, icon_w, device.keyboard, Rgba(225, 230, 245));
         std::string name = device.keyboard ? Tr("Keyboard", "Tastatur")
-                           : device.name.empty() ? Tr("Controller", "Controller")
-                                                 : device.name;
-        const float wrap = d1.x - d0.x - S(20);
+                           : device.shown_name.empty() ? Tr("Controller", "Controller")
+                                                       : device.shown_name;
+        const float text_x = flat ? icon.x + icon_w / 2 + S(12) : d0.x + S(10);
+        const float wrap = (flat ? d1.x - S(34) : d1.x - S(10)) - text_x;
         dl->PushClipRect(d0, d1, true);
         const ImVec2 ns = TextSize(BoldFont(), S(18), name, wrap);
-        Label(dl, BoldFont(), S(18), {ns.x < wrap ? (d0.x + d1.x - ns.x) / 2 : d0.x + S(10),
-                                      d0.y + S(84)},
-              kWhite, name, wrap);
+        const ImVec2 at = flat ? ImVec2{text_x, std::max(d0.y + S(2), middle - ns.y / 2)}
+                               : ImVec2{ns.x < wrap ? (d0.x + d1.x - ns.x) / 2 : text_x, d0.y + S(84)};
+        Label(dl, BoldFont(), S(18), at, kWhite, name, wrap);
         dl->PopClipRect();
         // Arrows: this card moves with left / right.
-        Label(dl, BoldFont(), S(26), {d0.x + S(8), d0.y + S(30)}, Rgba(255, 255, 255, 110), "<");
-        Label(dl, BoldFont(), S(26), {d1.x - S(22), d0.y + S(30)}, Rgba(255, 255, 255, 110), ">");
-        y = d1.y + S(12);
-        if (y > c1.y - S(140)) break;
+        // Drawn, as the menu's font has no < and > (they came out as question marks).
+        const float arrow_y = flat ? middle : d0.y + S(44), arrow = S(8);
+        const float left_x = d0.x + S(12), right_x = d1.x - S(12);
+        dl->AddTriangleFilled({left_x, arrow_y}, {left_x + arrow, arrow_y + arrow}, {left_x + arrow, arrow_y - arrow},
+                              Rgba(255, 255, 255, 150));
+        dl->AddTriangleFilled({right_x, arrow_y}, {right_x - arrow, arrow_y - arrow}, {right_x - arrow, arrow_y + arrow},
+                              Rgba(255, 255, 255, 150));
+        y = d1.y + card_gap;
       }
       if (!any) {
         const char* none = Tr("No controller", "Kein Controller");
@@ -305,6 +333,7 @@ class PlayerMenuDialog final : public rex::ui::ImGuiDialog {
   bool waiting_for_release_ = true;
   Clock::time_point open_time_ = Clock::now();
   std::unordered_map<uint64_t, PadState> pads_;  // by device
+  std::unordered_map<uint64_t, Clock::time_point> used_at_;  // when each device was last touched here
 };
 
 // UI thread only.

@@ -31,6 +31,10 @@
 
 #include <SDL3/SDL_hints.h>
 
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
+
 #include "dev/input_script.h"
 #include "dev/where.h"
 #include "portal/gone_pads.h"
@@ -181,6 +185,10 @@ struct DeviceRecord {
   bool by_hand = false;  // forced_user is somebody's choice, not FirstPadIsPlayerOne's or a reconnect's
   bool by_first_press = false;  // FirstPadIsPlayerOne made it player 1
   bool not_playing = false;  // put into "Not playing" by hand (SetDevicePlayer, NotPlayingLocked)
+  bool handheld = false;     // the built-in buttons of an AYN handheld (portal::IsHandheldPad)
+  // Two real controllers are there as well (a docked Thor with two players): the built-in buttons make room for them and
+  // don't play, unless somebody gives them a player in the player menu.
+  bool rests = false;
   bool motors_on = false;  // the last vibration it got wasn't zero
   bool pressed = false;  // has pressed a button since the game started (FirstPadIsPlayerOne)
   bool in_hand = false;  // has given any input since the game started (NoteInputLocked)
@@ -307,7 +315,7 @@ bool OtherPadPlaysLocked(const DeviceRecord& record) {
 }
 // In "Not playing" by hand: the game sees it untouched, its button entries still open the menus. Never the only one.
 bool NotPlayingLocked(const DeviceRecord& record) {
-  return record.not_playing && SilentForGame(UserOfLocked(record), true, OtherPadPlaysLocked(record));
+  return (record.not_playing || record.rests) && SilentForGame(UserOfLocked(record), true, OtherPadPlaysLocked(record));
 }
 portal::GonePads g_gone_pads;  // what was chosen for the ones that are gone; guarded by g_mutex
 
@@ -696,6 +704,8 @@ uint32_t UserOfLocked(const DeviceRecord& record) {
   if (record.synthetic) {
     return 0;
   }
+  // Behind four controllers: with nobody, not with player 1.
+  if (record.rests && record.ordinal >= rex::input::kMaxGuestUsers) return 2;
   return record.ordinal < rex::input::kMaxGuestUsers ? g_slot_users[record.ordinal] : 0;
 }
 
@@ -708,7 +718,7 @@ void FirstPadIsPlayerOne(uint64_t id, DeviceRecord& record) {
   if (record.keyboard || record.synthetic) return;
   const bool first = !record.pressed;
   record.pressed = true;
-  if (g_player_one_pressed) return;
+  if (g_player_one_pressed || (record.rests && !record.forced_user)) return;
   const uint32_t user = UserOfLocked(record);
   if (user == 0) {
     g_player_one_pressed = true;
@@ -741,6 +751,22 @@ bool RealPadLocked(const DeviceRecord& record) {
   return !record.synthetic && !record.keyboard && !record.guest && !record.remapped_twin;
 }
 
+// "Thor" for the built-in buttons of an AYN Thor, whose system calls them "Xbox Wireless Controller". Only for people to
+// read: the button pictures go by the system's name.
+std::string ShownName(const DeviceRecord& record) {
+  if (!record.handheld) return record.name;
+  static const std::string model = [] {
+    std::string text;
+#if defined(__ANDROID__)
+    char value[PROP_VALUE_MAX] = {};
+    if (__system_property_get("ro.product.model", value) > 0) text = value;
+    if (text.rfind("AYN ", 0) == 0) text.erase(0, 4);
+#endif
+    return text;
+  }();
+  return model.empty() ? record.name : model;
+}
+
 // The controllers for the log and a problem report's summary: name, USB id, how it is connected (never a serial number),
 // and which are left out.
 void LogControllersLocked() {
@@ -749,9 +775,11 @@ void LogControllersLocked() {
     const DeviceRecord& record = g_devices[uint64_t(info.id)];
     if (info.synthetic || record.keyboard || record.guest) continue;
     text += (text.empty() ? "" : "; ") + std::to_string(info.ordinal + 1) + ". " +
-            (info.name.empty() ? "controller" : info.name) + " (" + portal::PadIdText(info.guid) + ")";
+            (info.name.empty() ? "controller" : ShownName(record)) + " (" + portal::PadIdText(info.guid) + ")";
     if (record.remapped_twin) {
       text += ", left out: a remapper also shows it as a virtual controller";
+    } else if (record.rests && !record.forced_user) {
+      text += ", rests beside two controllers";
     } else if (record.copy_of) {
       text += ", left out: the same controller as " + std::to_string(g_devices[record.copy_of].order + 1);
     }
@@ -788,6 +816,19 @@ void PlaceDevicesLocked(std::vector<DeviceId>* left_out = nullptr) {
     }
     record.copy_of = copy_of;
   }
+  const auto external = std::count_if(pads.begin(), pads.end(), [](uint64_t id) {
+    return !g_devices[id].handheld && !g_devices[id].copy_of;
+  });
+  for (const uint64_t id : pads) {
+    DeviceRecord& record = g_devices[id];
+    record.rests = record.handheld && !record.copy_of && external >= 2;
+    if (!record.rests) continue;
+    record.in_play = false;
+    if (record.by_hand) continue;  // somebody gave it a player
+    record.forced_user.reset();    // only the first press or a reconnect did
+    record.by_first_press = false;
+    record.swapped_for.reset();
+  }
   std::vector<portal::PadPlace> places;
   std::vector<DeviceRecord*> records;
   g_connected.clear();
@@ -799,7 +840,7 @@ void PlaceDevicesLocked(std::vector<DeviceId>* left_out = nullptr) {
       record.ordinal = info.ordinal;  // parked behind every slot
       continue;
     }
-    places.push_back({record.order, record.ordinal, out, record.in_play});
+    places.push_back({record.order, record.ordinal, out, record.in_play, record.rests});
     records.push_back(&record);
   }
   portal::PlacePads(places);
@@ -952,7 +993,7 @@ class MenuInputDriver final : public InputDriver {
       if (!NotPlayingLocked(record)) NoteLastPadLocked(uint64_t(id), record, state.gamepad.buttons);
       if (state.gamepad.buttons) {
         FirstPadIsPlayerOne(uint64_t(id), record);
-        if (!record.in_play && !record.not_playing && skylanders::dev::HasPlayer()) record.in_play = true;
+        if (!record.in_play && !record.not_playing && !record.rests && skylanders::dev::HasPlayer()) record.in_play = true;
       }
     }
     uint16_t visible = state.gamepad.buttons;
@@ -1423,6 +1464,7 @@ class TrackingAssignment final : public rex::input::DeviceAssignment {
       record.synthetic = info.synthetic;
       record.name = info.name;
       record.guid = info.guid;
+      record.handheld = !info.synthetic && portal::IsHandheldPad(info.guid);
       record.order = info.ordinal;
       if (!twin) devices_.push_back(info.id);
     }
@@ -2071,6 +2113,7 @@ std::vector<ConnectedDevice> ConnectedDevices() {
     ConnectedDevice device;
     device.id = id;
     device.name = record.name;
+    device.shown_name = ShownName(record);
     device.slot = record.ordinal;
     device.user = UserOfLocked(record);
     device.natural_user = UserOfLocked(unmoved);
@@ -2080,6 +2123,10 @@ std::vector<ConnectedDevice> ConnectedDevices() {
     device.guest = record.guest;
     devices.push_back(std::move(device));
   }
+  std::vector<std::string> names;
+  for (const ConnectedDevice& device : devices) names.push_back(device.shown_name);
+  portal::NumberSameNames(names);
+  for (size_t i = 0; i < devices.size(); ++i) devices[i].shown_name = std::move(names[i]);
   return devices;
 }
 

@@ -102,11 +102,20 @@ struct PadPlace {
   uint32_t slot = 0;      // in: where it was (for `in_play`); out: where it is
   bool left_out = false;  // its slot is its order, and nobody makes room for it
   bool in_play = false;
+  bool rests = false;     // the handheld's own buttons beside two real controllers: behind everybody else
 };
 void PlacePads(std::span<PadPlace> pads);  // in connection order
 
 // "054C:0CE6, Bluetooth" from the text of SDL's joystick GUID (bus, vendor, product; it has no serial number). "XInput"
 // and "Raw Input" instead of the bus for the drivers that don't know it, "no USB id" without a vendor.
 std::string PadIdText(const std::string& guid);
+
+// The built-in controller of an AYN handheld (Thor, Odin), by the text of SDL's GUID. Its system shows it as 2020:0112 with
+// the name of an Xbox pad, and the first external controller as a copy with that one's name, 2020:0111.
+bool IsHandheldPad(const std::string& guid);
+
+// Controllers with the same name get a number each, in the order given: "Xbox One S Controller 1", "... 2". Names that are
+// there once, and empty ones, stay as they are.
+void NumberSameNames(std::span<std::string> names);
 
 }  // namespace skylanders::portal

@@ -290,6 +290,31 @@ int main() {
     CHECK(gap[0].slot == 1 && gap[1].slot == 3);
   }
 
+  // A handheld's own buttons beside two controllers: those two are the first players, whatever connected first.
+  {
+    PadPlace pads[] = {{0, 0, false, false, true}, {1, 1, false, false}, {2, 2, false, false}};
+    PlacePads(pads);
+    CHECK(pads[1].slot == 0 && pads[2].slot == 1 && pads[0].slot == 2);
+    // The second controller was player 2 in a level already: it stays, the new one becomes player 1.
+    PadPlace late[] = {{0, 0, false, false, true}, {1, 1, false, true}, {2, 0, false, false}};
+    PlacePads(late);
+    CHECK(late[1].slot == 1 && late[2].slot == 0 && late[0].slot == 2);
+    // One of the two goes: the handheld plays again.
+    PadPlace gone[] = {{0, 2, false, false}, {1, 0, false, true}};
+    PlacePads(gone);
+    CHECK(gone[0].slot == 1 && gone[1].slot == 0);
+  }
+  {
+    std::string names[] = {"Thor", "Pad", "Touch controls", "Pad", "", "", "Pad"};
+    NumberSameNames(names);
+    CHECK(names[0] == "Thor" && names[1] == "Pad 1" && names[2] == "Touch controls" && names[3] == "Pad 2" &&
+          names[4].empty() && names[5].empty() && names[6] == "Pad 3");
+  }
+  CHECK(IsHandheldPad("0500a3b8202000001201000000000000"));
+  CHECK(!IsHandheldPad("0500a3b8202000001101000000000000"));
+  CHECK(!IsHandheldPad("0500a3b85e040000fd02000003090000"));
+  CHECK(!IsHandheldPad(""));
+
   // The report's ids.
   CHECK(PadIdText("0300a3b84c050000e60c000000006800") == "054C:0CE6, USB");
   CHECK(PadIdText("0500a3b84c050000e60c000000016800") == "054C:0CE6, Bluetooth");
