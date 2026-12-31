@@ -109,4 +109,8 @@ void PlacePads(std::span<PadPlace> pads);  // in connection order
 // and "Raw Input" instead of the bus for the drivers that don't know it, "no USB id" without a vendor.
 std::string PadIdText(const std::string& guid);
 
+// Controllers with the same name get a number each, in the order given: "Xbox One S Controller 1", "... 2". Names that are
+// there once, and empty ones, stay as they are.
+void NumberSameNames(std::span<std::string> names);
+
 }  // namespace skylanders::portal

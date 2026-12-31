@@ -2076,6 +2076,10 @@ std::vector<ConnectedDevice> ConnectedDevices() {
     device.guest = record.guest;
     devices.push_back(std::move(device));
   }
+  std::vector<std::string> names;
+  for (const ConnectedDevice& device : devices) names.push_back(device.name);
+  portal::NumberSameNames(names);
+  for (size_t i = 0; i < devices.size(); ++i) devices[i].shown_name = std::move(names[i]);
   return devices;
 }
 

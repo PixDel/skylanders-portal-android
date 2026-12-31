@@ -213,6 +213,16 @@ void PlacePads(std::span<PadPlace> pads) {
   }
 }
 
+void NumberSameNames(std::span<std::string> names) {
+  std::map<std::string, int> count, given;
+  for (const std::string& name : names) ++count[name];
+  for (std::string& name : names) {
+    if (name.empty() || count[name] < 2) continue;
+    const int number = ++given[name];
+    name += " " + std::to_string(number);
+  }
+}
+
 std::string PadIdText(const std::string& guid) {
   // Two hex digits a byte: bus 0-1, a checksum 2-3, vendor 4-5, zero, product 8-9, zero, version, the driver's letter 14.
   if (guid.size() != 32 ||

@@ -275,8 +275,8 @@ class PlayerMenuDialog final : public rex::ui::ImGuiDialog {
         DrawDeviceIcon(dl, {(d0.x + d1.x) / 2, d0.y + S(44)}, S(92), device.keyboard,
                        Rgba(225, 230, 245));
         std::string name = device.keyboard ? Tr("Keyboard", "Tastatur")
-                           : device.name.empty() ? Tr("Controller", "Controller")
-                                                 : device.name;
+                           : device.shown_name.empty() ? Tr("Controller", "Controller")
+                                                       : device.shown_name;
         const float wrap = d1.x - d0.x - S(20);
         dl->PushClipRect(d0, d1, true);
         const ImVec2 ns = TextSize(BoldFont(), S(18), name, wrap);

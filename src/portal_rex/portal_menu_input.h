@@ -249,6 +249,7 @@ bool IsActionChord(ButtonAction action, uint16_t buttons);
 struct ConnectedDevice {
   rex::input::DeviceId id;
   std::string name;
+  std::string shown_name;  // `name`, with a number where several controllers have the same one
   uint32_t slot = 0;       // connection order
   uint32_t user = 0;       // the player it plays as now
   uint32_t natural_user = 0;  // the player it plays as when nobody moved it

@@ -299,5 +299,13 @@ int main() {
   CHECK(PadIdText("03000000476f6f642050616400000000") == "no USB id, USB");
   CHECK(PadIdText("") == "no USB id");
 
+  // Controllers with the same name are told apart by a number.
+  {
+    std::string names[] = {"Pad A", "Pad B", "Pad C", "Pad B", "", "", "Pad B"};
+    NumberSameNames(names);
+    CHECK(names[0] == "Pad A" && names[1] == "Pad B 1" && names[2] == "Pad C" && names[3] == "Pad B 2" &&
+          names[4].empty() && names[5].empty() && names[6] == "Pad B 3");
+  }
+
   return Finish("twin_pads");
 }
