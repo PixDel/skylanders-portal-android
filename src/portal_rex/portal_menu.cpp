@@ -14857,6 +14857,25 @@ std::shared_ptr<const FigureImage> SecondScreenArt(std::string key) {
       .value_or(nullptr);
 }
 
+// A Recent entry held on the second screen: out of player 1's list, as L3 in the menu's Recent tab. `index` is its
+// place among SecondScreenLibrary's E lines, `figures` what stood there: false when the list is another one by now.
+bool SecondScreenForgetRecent(size_t index, const std::vector<std::pair<uint16_t, uint16_t>>& figures) {
+  return OnUIThread<bool>([index, figures] {
+           Library library;
+           library.Build(0);
+           if (index >= library.recent().size()) return false;
+           const RecentEntry& entry = library.recent()[index];
+           const bool same = std::ranges::equal(entry.figures, figures, [](const SkylanderInfo* sky, const auto& figure) {
+             return sky->id == figure.first && sky->variant == figure.second;
+           });
+           if (!same || entry.paths.empty()) return false;
+           ForgetRecent(0, entry.paths);
+           REXLOG_INFO("Second screen: {} out of Recent", entry.figures.front()->name);
+           return true;
+         })
+      .value_or(false);
+}
+
 std::string SecondScreenOnPortal() {
   // "<id>-<variant>" of player 1's Skylanders, space separated.
   std::string out;
@@ -15023,15 +15042,29 @@ extern "C" JNIEXPORT jintArray JNICALL Java_de_pixdel_ssarecomp_SecondScreen_nat
   if (chars) env->ReleaseStringUTFChars(key, chars);
   return ToJava(env, skylanders::SecondScreenArt(std::move(text)));
 }
+namespace {
+// {id, variant, id, variant...}
+std::vector<std::pair<uint16_t, uint16_t>> FiguresFromJava(JNIEnv* env, jintArray figures) {
+  const jsize n = env->GetArrayLength(figures);
+  std::vector<jint> values(static_cast<size_t>(n));
+  env->GetIntArrayRegion(figures, 0, n, values.data());
+  std::vector<std::pair<uint16_t, uint16_t>> out;
+  for (jsize i = 0; i + 1 < n; i += 2) out.emplace_back(uint16_t(values[size_t(i)]), uint16_t(values[size_t(i) + 1]));
+  return out;
+}
+}  // namespace
+
+// A Recent entry out of the list, by its place there and its figures.
+extern "C" JNIEXPORT jboolean JNICALL Java_de_pixdel_ssarecomp_SecondScreen_nativeForgetRecent(JNIEnv* env, jclass,
+                                                                                        jint index, jintArray figures) {
+  if (index < 0 || !figures) return JNI_FALSE;
+  return skylanders::SecondScreenForgetRecent(size_t(index), FiguresFromJava(env, figures)) ? JNI_TRUE : JNI_FALSE;
+}
 // The figures to put on together, as {id, variant, id, variant...} (a swapper's top and bottom).
 extern "C" JNIEXPORT void JNICALL Java_de_pixdel_ssarecomp_SecondScreen_nativeSwapToFigures(JNIEnv* env, jclass,
                                                                                      jintArray figures) {
   if (!skylanders::g_app_context || !figures) return;
-  const jsize n = env->GetArrayLength(figures);
-  std::vector<jint> values(static_cast<size_t>(n));
-  env->GetIntArrayRegion(figures, 0, n, values.data());
-  std::vector<std::pair<uint16_t, uint16_t>> wanted;
-  for (jsize i = 0; i + 1 < n; i += 2) wanted.emplace_back(uint16_t(values[size_t(i)]), uint16_t(values[size_t(i) + 1]));
+  const std::vector<std::pair<uint16_t, uint16_t>> wanted = FiguresFromJava(env, figures);
   skylanders::g_app_context->CallInUIThread([wanted] { skylanders::SwapToFiguresForPlayer1(wanted, 10); });
 }
 #endif
