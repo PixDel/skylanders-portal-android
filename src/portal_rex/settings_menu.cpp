@@ -55,6 +55,7 @@
 #include "portal_rex/portal_menu_input.h"
 #include "portal_rex/portal_rex.h"
 #include "portal_rex/picture_check.h"
+#include "portal_rex/player_menu.h"
 #include "portal_rex/last_seconds.h"
 #include "portal_rex/problem_note.h"
 #include "portal_rex/settings_file.h"
@@ -466,7 +467,10 @@ constexpr PadRow kPadRows[] = {
 
 SettingsPage ControllerPage() {
   SettingsPage page{"Controller", "Controller", {}};
-  // The buttons of a Nintendo controller by their labels (Core of Light #95): first, before the single buttons'
+  // Which controller plays as which player, on top: people look for it here, and on the Controls page it is easy to miss
+  // between the button combinations.
+  page.settings.push_back(PlayerMenuSetting());
+  // The buttons of a Nintendo controller by their labels (Core of Light #95): before the single buttons'
   // jobs, which then go by the labels too.
   if (rex::cvar::GetFlagInfo("pad_layout")) {
     Setting s;
