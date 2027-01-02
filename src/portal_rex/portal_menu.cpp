@@ -2911,11 +2911,17 @@ class Library {
     std::vector<OwnedFigure> all;
     const bool shared = SharedProgressOn();
     std::vector<portal::SharedView> views;  // one for each of `all`
+    size_t files = 0, unreadable = 0, unknown = 0;
     for (const portal::FigureCatalogEntry& entry : portal::ScanFigureCatalog(FiguresDir())) {
       std::optional<portal::FigureData> data = portal::LoadFigureFileKept(entry.path, entry.mtime, entry.size);
-      if (!data) continue;
+      ++files;
+      if (!data) {
+        ++unreadable;
+        continue;
+      }
       OwnedFigure figure;
       Read(figure, *data);
+      if (!figure.sky) ++unknown;
       figure.path = entry.path;
       figure.mtime = entry.mtime;
       if (real_toys_only_ && figure.catalog && !IsItem(figure.catalog) && !IsCompanion(figure.catalog) &&
@@ -2932,6 +2938,13 @@ class Library {
     }
     storage_ = std::move(all);
     IndexOwned();
+    // A figure that isn't offered although its file is there (Core of Light #369): the log says whether the file was read.
+    static std::array<size_t, 3> told{SIZE_MAX, SIZE_MAX, SIZE_MAX};
+    if (const std::array<size_t, 3> now{files, unreadable, unknown}; now != told) {
+      told = now;
+      REXLOG_INFO("Portal menu: {} figure files in the folder, {} can't be read, {} are of no figure I know", files, unreadable,
+                  unknown);
+    }
     if (const auto took = std::chrono::steady_clock::now() - start; took > std::chrono::milliseconds(300)) {
       REXLOG_INFO("Portal menu: reading {} figure files took {} ms", storage_.size(),
                   std::chrono::duration_cast<std::chrono::milliseconds>(took).count());
@@ -6946,7 +6959,7 @@ class PortalMenuDialog final : public rex::ui::ImGuiDialog {
       const SkylanderInfo* sky = RunFigureOf(run_packs_[i]);
       const Element element = sky ? ElementOf(*sky) : Element::kNone, lit = chosen ? element : Element::kNone;
       const ImVec2 c{x, base};
-      DrawStonePortal(dl, c, r, light_of(element), false, lit, still);
+      DrawStonePortal(dl, c, r, light_of(element), false, element, still);  // its own symbol in front; only the chosen one glows
       const float sway = still ? 0.0f : std::sin(float(ImGui::GetTime()) * 1.4f + float(i) * 2) * S(6);
       DrawElementBadge(dl, {c.x, c.y - r * 0.92f + sway}, r * 0.42f, element);
       DrawStonePortal(dl, c, r, light_of(element), true, lit, still);
@@ -12904,6 +12917,8 @@ void OpenAutoMenu(uint32_t user) {
 
 }  // namespace
 
+void SetPromptBox(bool (*up)(), float bottom) { menu_draw::SetWishBarsBelow(up, bottom); }
+
 bool PortalMenuOpensByItself() {
   return REXCVAR_GET(portal_menu_auto_open) && GetSoftwarePortal() && !RealPortalConnected();
 }
@@ -13145,8 +13160,8 @@ static struct FinishedCommand {
   }
 } g_finished_command;
 
-// For tests: `mouse <x> <y> [click]` moves the menus' mouse there (0 to 1 across the window) and clicks, without the real
-// one: only the menus see it. From a little beside it, so the menus take it as moved.
+// For tests: `mouse <x> <y> [click|double]` moves the menus' mouse there (0 to 1 across the window) and clicks once or
+// twice, without the real one: only the menus see it. From a little beside it, so the menus take it as moved.
 static struct MouseCommand {
   MouseCommand() {
     dev::RegisterScriptCommand("mouse", [](const std::string& args) {
@@ -13158,20 +13173,22 @@ static struct MouseCommand {
         return;
       }
       words >> click;
-      const auto step = [](float to_x, float to_y, bool down) {
+      const auto step = [](float to_x, float to_y, bool down, int ms = 120) {
         g_app_context->CallInUIThread([to_x, to_y, down] {
           if (!g_drawer) return;
           ImGuiIO& io = g_drawer->GetIO();
           io.MousePos = {to_x * io.DisplaySize.x, to_y * io.DisplaySize.y};
           io.MouseDown[0] = down;
         });
-        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
       };
       step(x + (x > 0.5f ? -0.03f : 0.03f), y, false);
       step(x, y, false);
       if (click == "click") {
         step(x, y, true);
         step(x, y, false);
+      } else if (click == "double") {
+        for (const bool down : {true, false, true, false}) step(x, y, down, 60);
       }
       REXLOG_INFO("Input script: mouse {}", args);
     });
@@ -13558,6 +13575,9 @@ void MenuFiguresGo(uint32_t user, std::vector<int> gone, std::string what, std::
   });
 }
 
+// The last real toy that arrived in each slot, for RealToyOwner: (user + 1) << 16 | its number, 0 without an owner.
+std::array<std::atomic<uint32_t>, 16> g_real_toy_owner{};
+
 // hybrid: a figure from the real portal arrived in `slot`. A Skylander belongs to the player who asked for it
 // (portal/figure_wish.h), else to the player whose menu is open (the game waits for that player's figure, and the menu
 // closes), else to the player with the other half for a swapper half, else to the first player without a figure; with a run
@@ -13566,6 +13586,7 @@ void MenuFiguresGo(uint32_t user, std::vector<int> gone, std::string what, std::
 void RealFigureArrived(int slot) {
   portal::SoftwarePortal* software = GetSoftwarePortal();
   const SkylanderInfo* sky = FigureIn(slot);
+  if (size_t(slot) < g_real_toy_owner.size()) g_real_toy_owner[size_t(slot)] = 0;
   if (!software || !sky || StandsBeside(*sky)) return;
   const std::optional<uint32_t> wished = TakeWish(slot, *sky);
   std::optional<uint32_t> owner = wished;
@@ -13590,12 +13611,13 @@ void RealFigureArrived(int slot) {
   }
   for (auto& slots : g_player_slots) slots.erase(std::remove(slots.begin(), slots.end(), slot), slots.end());
   if (!owner) return;
+  if (size_t(slot) < g_real_toy_owner.size()) g_real_toy_owner[size_t(slot)] = (*owner + 1) << 16 | sky->id;
   // The one they played until now came from the menu: it goes, the toy they asked for is in its place.
   if (wished) GuestFiguresStayOff(LiftPlayer(*wished));
   g_player_slots[*owner].push_back(slot);
   CountForTeam(*owner, g_player_slots[*owner]);
   if (!wished && !menu_does_it && usable && half != SwapperHalf::kNone) SameHalfGoes(*owner, slot, half, nullptr);
-  REXLOG_INFO("Portal menu: {} from the real portal is player {}'s{}", sky->name, *owner + 1, wished ? " (asked for)" : "");
+  REXLOG_INFO("Portal menu: {} from the real portal is player {}'s{}", sky->name, PlayerIndexOfUser(*owner) + 1, wished ? " (asked for)" : "");
 }
 
 }  // namespace
@@ -14892,6 +14914,21 @@ std::string SecondScreenOnPortal() {
   return out;
 }
 #endif
+
+std::optional<uint32_t> RealToyOwner(uint16_t toy) {
+  std::optional<uint32_t> owner;
+  for (size_t slot = 0; slot < g_real_toy_owner.size(); ++slot) {
+    const uint32_t value = g_real_toy_owner[slot].load();
+    if (!value || uint16_t(value) != toy) continue;
+    // The note outlives the toy: one that has left again says nothing about the same Skylander from the menu.
+    const SkylanderInfo* sky = FigureIn(int(slot));
+    if (!sky || sky->id != toy) continue;
+    if (owner && *owner != (value >> 16) - 1) return std::nullopt;
+    owner = (value >> 16) - 1;
+  }
+  return owner;
+}
+
 std::vector<uint16_t> ToysOfPlayer(uint32_t user) {
   std::vector<uint16_t> toys;
   for (int slot : PlayerSkylanderSlots(user)) {

@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -50,6 +51,7 @@
 #include <rex/ui/keybinds.h>
 #include <rex/ui/windowed_app_context.h>
 
+#include "portal/key_binds.h"
 #include "portal/picture_size.h"
 #include "portal/setting_look.h"
 #include "portal/texts.h"
@@ -414,6 +416,11 @@ constexpr KeyRow kKeyRows[] = {
 
 void EditSetting(const std::string& cvar, const std::string& value);  // below
 
+std::map<std::string, std::string>& KeyDefaults() {
+  static std::map<std::string, std::string> defaults;
+  return defaults;
+}
+
 SettingsPage KeyboardPage() {
   SettingsPage page{"Keyboard", "Tastatur", {}};
   for (const KeyRow& row : kKeyRows) {
@@ -449,9 +456,7 @@ SettingsPage KeyboardPage() {
   reset.keep_open = true;
   reset.action = [] {
     for (const KeyRow& row : kKeyRows) {
-      if (const rex::cvar::FlagEntry* info = rex::cvar::GetFlagInfo(row.cvar)) {
-        EditSetting(row.cvar, info->default_value);
-      }
+      if (rex::cvar::GetFlagInfo(row.cvar)) EditSetting(row.cvar, KeyDefault(row.cvar));
     }
   };
   page.settings.push_back(std::move(reset));
@@ -687,6 +692,9 @@ rex::ui::VirtualKey VirtualKeyOf(ImGuiKey key) {
     case ImGuiKey_KeypadSubtract: return VK::kSubtract;
     case ImGuiKey_KeypadMultiply: return VK::kMultiply;
     case ImGuiKey_KeypadDivide: return VK::kDivide;
+    case ImGuiKey_MouseLeft: return VK::kLButton;
+    case ImGuiKey_MouseRight: return VK::kRButton;
+    case ImGuiKey_MouseMiddle: return VK::kMButton;
     default: return VK::kNone;
   }
 }
@@ -842,6 +850,8 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
       Start();
     }
     SetScale(io.DisplaySize.y / 1080.0f);
+    click_taken_ = !listen_cvar_.empty();
+    if (ImGui::IsMouseClicked(0)) press_taken_ = click_taken_;
     if (!listen_cvar_.empty()) {
       ListenForKey();
     } else {
@@ -1119,7 +1129,7 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
     }
     if (!Enabled(s)) return;  // greyed: its enabled_by setting is off
     if (s.key_bind) {
-      if (a.accept || a.left || a.right) listen_cvar_ = s.cvar;
+      if (a.accept || a.left || a.right) Listen(s.cvar);
       return;
     }
     if (a.left) Change(s, -1);
@@ -1128,6 +1138,11 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
 
   // A key row waits for its key: the first key pressed becomes the bind; Esc (or a controller's B)
   // keeps the old one, Delete puts the default back.
+  // A left click for this menu. While a key row waits the click is that row's, and it must not press what is under it too.
+  bool Clicked() const { return !click_taken_ && ImGui::IsMouseClicked(0); }
+  // The same for the rows, which act when the button or finger is let go: not if its press was a key row's.
+  bool TapHere() const { return !press_taken_ && !click_taken_ && Tapped(); }
+
   void ListenForKey() {
     const Actions a = ReadActions();
     for (int k = ImGuiKey_NamedKey_BEGIN; k < ImGuiKey_NamedKey_END; ++k) {
@@ -1138,20 +1153,42 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
         return;
       }
       if (key == ImGuiKey_Delete) {
-        if (const rex::cvar::FlagEntry* info = rex::cvar::GetFlagInfo(listen_cvar_)) {
-          EditSetting(listen_cvar_, info->default_value);
+        const std::string standard = KeyDefault(listen_cvar_);
+        for (const std::string& name : portal::key_binds::Split(standard)) {
+          if (portal::key_binds::IsClick(name)) TakeClickFromOthers(name);
         }
+        EditSetting(listen_cvar_, standard);
         listen_cvar_.clear();
         return;
       }
       const std::string name = rex::ui::VirtualKeyToString(VirtualKeyOf(key));
-      if (name.empty()) continue;  // a controller's or the mouse's, or one the SDK can't bind
-      EditSetting(listen_cvar_, name);
-      REXLOG_INFO("Settings menu: {} = {}", listen_cvar_, name);
+      if (name.empty()) continue;  // a controller's, or one the SDK can't bind
+      if (portal::key_binds::IsClick(name)) {
+        // The second half of a double click on the row isn't meant as its key.
+        if (Clock::now() - listen_since_ < std::chrono::milliseconds(400)) continue;
+        TakeClickFromOthers(name);
+      }
+      const std::string value = portal::key_binds::With(ValueOf(listen_cvar_), name);
+      EditSetting(listen_cvar_, value);
+      REXLOG_INFO("Settings menu: {} = {}", listen_cvar_, value);
       listen_cvar_.clear();
       return;
     }
     if (a.back) listen_cvar_.clear();
+  }
+
+  // A click only takes the place of a click, and one row has it: on two it would press both buttons.
+  void TakeClickFromOthers(const std::string& click) {
+    for (const KeyRow& row : kKeyRows) {
+      if (listen_cvar_ == row.cvar || !rex::cvar::GetFlagInfo(row.cvar)) continue;
+      const std::string before = ValueOf(row.cvar), after = portal::key_binds::Without(before, click);
+      if (portal::key_binds::Split(before) != portal::key_binds::Split(after)) EditSetting(row.cvar, after);
+    }
+  }
+
+  void Listen(const std::string& cvar) {
+    listen_cvar_ = cvar;
+    listen_since_ = Clock::now();
   }
 
   static setting_look::Look LookOf(const Setting& s) { return setting_look::LookOf(s.cvar, s.en); }
@@ -1255,7 +1292,7 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
       if (ImGui::IsMouseHoveringRect(r0, r1)) {
         const ImGuiIO& io = ImGui::GetIO();
         if (io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f) ask_choice_ = i;
-        if (Tapped()) {  // on the lift, as the rows: a press here let the lift hit the row below
+        if (TapHere()) {  // on the lift, as the rows: a press here let the lift hit the row below
           dialog_tap_frame_ = ImGui::GetFrameCount();
           ChooseAsk(i);
           return;
@@ -1290,7 +1327,7 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
       if (ImGui::IsMouseHoveringRect(r0, r1)) {
         const ImGuiIO& io = ImGui::GetIO();
         if (io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f) confirm_choice_ = i;
-        if (Tapped()) {  // on the lift, as the rows: a press here let the lift hit the row below
+        if (TapHere()) {  // on the lift, as the rows: a press here let the lift hit the row below
           dialog_tap_frame_ = ImGui::GetFrameCount();
           ChooseConfirm(i);
           return;
@@ -1384,7 +1421,7 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
       const float row_mid = r0.y + (classic ? row_h / 2 : S(27.5f));
       const bool active = i == row_;
       // The mouse chooses by pointing, a finger by a tap: under a finger that scrolls the choice stays.
-      const bool tapped = takes && ImGui::GetFrameCount() != dialog_tap_frame_ && OverRow(r0, r1, a, b) && Tapped();
+      const bool tapped = takes && ImGui::GetFrameCount() != dialog_tap_frame_ && OverRow(r0, r1, a, b) && TapHere();
       if ((takes && MouseHovers(r0, r1, a, b)) || tapped) row_ = i;
       const bool enabled = Enabled(s);
       // Readable on the blue row too, and over the game's picture; not see-through there: the words' dark edge would
@@ -1509,7 +1546,7 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
       const bool shows_first = TouchUsed() && !active && options.size() > 2;
       if (tapped && !shows_first && ImGui::IsMouseHoveringRect(v0, v1)) {
         if (s.key_bind) {
-          listen_cvar_ = s.cvar;
+          Listen(s.cvar);
         } else {
           Change(s, ImGui::GetIO().MousePos.x < (v0.x + v1.x) / 2 ? -1 : +1);
         }
@@ -1693,7 +1730,7 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
         }
         Label(dl, BoldFont(), SmallText(), {x + S(14), NewLook() ? CapCentredY(y + S(kChoice / 2), SmallText()) : y + S(kChoice / 2 - 11)},
               !current ? kWhite : NewLook() ? kGold : kInk, text);
-        if (over && !current && (TouchUsed() ? Tapped() : ImGui::IsMouseClicked(0))) wanted = index < 0 ? int(i) + 1 : int(i) - index;
+        if (over && !current && (TouchUsed() ? TapHere() : Clicked())) wanted = index < 0 ? int(i) + 1 : int(i) - index;
         x += ts.x + S(40);
       }
       y += S(kChoice + 20);
@@ -1955,6 +1992,9 @@ class SettingsMenuDialog final : public rex::ui::ImGuiDialog {
   int confirm_choice_ = 0;
   bool ask_ = false;               // an action row's question (Setting::confirm_en)
   std::string listen_cvar_;        // a key row waiting for its key (Setting::key_bind)
+  Clock::time_point listen_since_{};
+  bool click_taken_ = false;       // a key row waited when this frame began
+  bool press_taken_ = false;       // and it did when the button went down
   int ask_choice_ = 1;
   std::string ask_en_, ask_de_;
   std::array<const char*, 2> ask_options_{};
@@ -2105,6 +2145,14 @@ void RegisterSettingsMenu(rex::ui::ImGuiDrawer* drawer, rex::ui::WindowedAppCont
 }
 
 void SetControllerPicture(ControllerPicture picture) { g_picture = std::move(picture); }
+
+void SetKeyDefault(const std::string& cvar, const std::string& value) { KeyDefaults()[cvar] = value; }
+
+std::string KeyDefault(const std::string& cvar) {
+  if (const auto it = KeyDefaults().find(cvar); it != KeyDefaults().end()) return it->second;
+  const rex::cvar::FlagEntry* info = rex::cvar::GetFlagInfo(cvar);
+  return info ? info->default_value : std::string();
+}
 
 void ShutdownSettingsMenu() {
   g_menu.reset();
